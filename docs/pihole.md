@@ -36,15 +36,15 @@ therefore keeps **one shared server-side session** for all browsers:
 - The sid lives in the `Pihole` object and is refreshed lazily on 401
   (re-login + one retry).
 - Unauthenticated calls to Pi-hole endpoints return **401** through the proxy
-  just like the gateway API does.
-- `/api/pihole/status` is the exception: it answers `{configured:false}` for
-  unauthenticated callers, so the login page never sees an error.
+  just like the gateway API does — except `/api/pihole/status` when the
+  integration is off, which answers `{configured:false}` with a 200 so the
+  login page never sees an error.
 
 ## Routes
 
 | Route | What it does |
 |---|---|
-| `GET /api/pihole/status` | Local aggregation, **never errors**: `{configured, host, reachable, version, blocking, error}`. `configured:false` when the integration is off — the UI uses this to hide every Pi-hole card. |
+| `GET /api/pihole/status` | Local aggregation, **never returns a server error**: when the integration is off it answers `{configured:false}` (200, even unauthenticated); when configured it needs a UI session like every other API route, and reports reachability problems as `{reachable:false, error:"…"}` instead of an HTTP error. The UI uses `configured` to hide every Pi-hole card. |
 | `/api/pihole/<path…>` | Passthrough to Pi-hole `/api/<path…>`. JSON is forwarded as-is (unlike the gateway proxy there is no form conversion). `GET`/`POST`/`PUT`/`DELETE`/`PATCH` are proxied. |
 | Writes via the proxy | Require the `X-UI: 1` header, same rule as the gateway API — a drive-by form POST from another origin can't toggle your DNS. |
 
