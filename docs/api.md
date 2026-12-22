@@ -225,14 +225,23 @@ All four NAT rule operations are **confirmed working**.
 
 ## 12. Diagnostics (internet utilities)
 
+Each tool is a two-step **PUT** flow, verified live 2026-12-22 (and matching
+the stock UI's JS bundle, which is served at `/main.<hash>.js`): `PUT
+…/{tool}_config` sets the run parameters, then `PUT …/{tool}` with
+`requested=true` starts the run; poll the state route until
+`diagnosticsState` is terminal. The `*_config` and state routes reject **GET
+and POST with 405** (write-only). `interface` is a validated uppercase enum —
+the stock UI always sends `WAN`. States go `NONE → REQUESTED → COMPLETE |
+ERROR_* (e.g. ERROR_CANNOTRESOLVEHOSTNAME) | CANCELED`.
+
 | Method | Route | What it does |
 |---|---|---|
-| GET | `/api/v1/internet_utilities/ping` | `[✓]` Ping results state (success/failure counts, response times) |
-| POST | `[js]` `/api/v1/internet_utilities/ping_config` | `[✗ GET→405]` Run a ping (target etc.) — write-only |
-| GET | `/api/v1/internet_utilities/nslookup` | `[✓]` DNS lookup results state |
-| POST | `[js]` `/api/v1/internet_utilities/nslookup_config` | `[✗ GET→405]` Run an nslookup |
-| GET | `/api/v1/internet_utilities/traceroute` | `[✓]` Traceroute results (hops) |
-| POST | `[js]` `/api/v1/internet_utilities/traceroute_config` | `[✗ GET→405]` Run a traceroute |
+| PUT | `/api/v1/internet_utilities/ping_config` | `[✓]` Set ping parameters — form: `host`, `numberOfRepetitions`, `interface=WAN` |
+| GET/PUT | `/api/v1/internet_utilities/ping` | `[✓]` GET → ping state/results (`diagnosticsState`, success/failure counts, min/avg/max ms); PUT `requested=true` starts the run |
+| PUT | `/api/v1/internet_utilities/nslookup_config` | `[✓]` Set lookup parameters — form: `host`, `interface=WAN` |
+| GET/PUT | `/api/v1/internet_utilities/nslookup` | `[✓]` GET → state + `results_list` (status, answertype, ipaddresses); PUT `requested=true` starts it |
+| PUT | `/api/v1/internet_utilities/traceroute_config` | `[✓]` Set traceroute parameters — form: `host`, `maxHopCount`, `interface=WAN` |
+| GET/PUT | `/api/v1/internet_utilities/traceroute` | `[✓]` GET → state + `routeHops`; PUT `requested=true` starts it |
 | — | `/api/v1/internet_utilities/speedtest` (+ `download`, `upload`, `*_config`) | `[✗]` Speed test (not present; base route deliberately not probed) |
 | — | `/api/v1/internet_utilities/tcpdump/{interfaces,start,stop}` | `[✗]` Packet capture |
 
@@ -267,6 +276,7 @@ All four NAT rule operations are **confirmed working**.
 | Add port forward | `POST /api/v1/nat/rules` (form: `enable`, `description`, `service=OTHER`, `protocol`, `ipaddress`, `externalPort`, `internalPort`, `externalEndPort`, optional `ipremote`) |
 | Edit/toggle rule | `PUT /api/v1/nat/rules/{id}` |
 | Delete rule | `DELETE /api/v1/nat/rules/{id}` |
+| Diagnostics | `PUT /api/v1/internet_utilities/{ping,nslookup,traceroute}_config` → `PUT /api/v1/internet_utilities/{tool}` (`requested=true`) → poll GET for state |
 | CSRF | send `X-CSRF-Token` (= `__Host-csrf_token` cookie) on writes |
 
 ## Notes & caveats

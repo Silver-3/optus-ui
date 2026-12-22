@@ -58,17 +58,19 @@ browser ──► server.py (static SPA + auth proxy) ──► modem REST API
 
 ## Important caveats
 
-**Write payload format.** The router's own JS bundle is not distributed by this
-firmware (it 404s even when authenticated), so the exact field names the stock
-UI sends could not be extracted. Instead, writes mirror the *field names the
-GET endpoints return* as flat form-urlencoded objects. Nested structures are
-flattened by dropping them; every page therefore sends flat fields only. If a write is
-rejected, the gateway's error message is surfaced verbatim in the UI.
+**Write payload format.** The router's own JS bundle (`main.<hash>.js`) is
+served at the firmware root and exposes the exact contracts the stock UI uses
+— the diagnostics page was verified against it. Elsewhere, writes mirror the
+*field names the GET endpoints return* as flat form-urlencoded objects. Nested
+structures are flattened by dropping them; every page therefore sends flat
+fields only. If a write is rejected, the gateway's error message is surfaced
+verbatim in the UI.
 
-**Diagnostics write routes** (`/api/v1/internet_utilities/{ping,nslookup,traceroute}_config`)
-are write-only (GET → 405) and were never probed, so the UI sends a best-guess
-body (`host`, plus `count` for ping) and polls the GET state endpoint for
-results. Raw gateway responses are shown if anything unexpected happens.
+**Diagnostics** (`/api/v1/internet_utilities/{ping,nslookup,traceroute}_config`)
+are two-step PUT flows (verified live): set the config (`host`, tool-specific
+fields, `interface=WAN`), then PUT the state route with `requested=true` to
+run it, and poll the state endpoint for results. These routes reject GET/POST
+with 405 — hence PUT.
 
 **Deliberately not exposed** (unprobed and/or destructive — use the stock UI):
 
