@@ -57,6 +57,19 @@ back to the gateway's live buffer. Recording interval is `LOG_POLL` seconds
 (default 60; `0` disables, or `--log-poll`). The file rotates itself once it
 passes 4 MB.
 
+## Pi-hole integration (optional)
+
+If you run a [Pi-hole](https://pi-hole.net) as your DNS server, `server.py` can
+fold it into the UI: DHCP leases on the LAN page, a blocking toggle + upstream
+resolvers + query stats on the DNS page, Pi-hole's local DNS records and known
+clients on the Hosts page, and a blocking/query stat card on the Dashboard.
+Everything Pi-hole-fed is marked with a **Pi-hole** pill, and a Pi-hole outage
+never breaks a page — the cards just disappear or show a warning.
+
+It's off until you set `PIHOLE_HOST` (and `PIHOLE_PASSWORD`) in `.env`. One
+write is exposed — pause/resume DNS blocking, behind a confirm dialog. Full
+details, config and troubleshooting: [`docs/pihole.md`](docs/pihole.md).
+
 ## Architecture
 
 ```
@@ -66,13 +79,17 @@ browser ──► server.py (static SPA + auth proxy) ──► modem REST API
               │  · JSON bodies → form-urlencoded (what the modem expects)
               │  · adds CSRF header + Origin/Referer on writes
               └  · multipart bodies passed through (backup restore)
+
+browser ──► server.py ──► Pi-hole API   (optional; /api/pihole/* passthrough,
+                                          one shared server-side session)
 ```
 
 - `server.py` — proxy + static server + background log recorder (stdlib only)
-- `web/` — the SPA: `index.html`, `css/style.css`, `js/{app,api,ui}.js`,
+- `web/` — the SPA: `index.html`, `css/style.css`, `js/{app,api,ui,pihole}.js`,
   `js/pages/*.js` (one module per page)
 - `logs/gateway.log` — the recorded event history (created at runtime, gitignored)
 - `docs/api.md` — the reverse-engineered API map this UI was built from
+- `docs/pihole.md` — the Pi-hole integration: config, routes, troubleshooting
 
 ## Important caveats
 
