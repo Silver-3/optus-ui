@@ -2,18 +2,22 @@
 
 import { api, all, ok } from "../api.js";
 import {
-  h, icon, card, kv, pill, spinner, toast, table, note, formCard, confirmDialog, modal, refreshBtn,
+  h, icon, card, kv, pill, spinner, toast, table, note, formCard, confirmDialog, modal, refreshBtn, fmt,
 } from "../ui.js";
+import { status as phStatus, get as phGet, post as phPost, badge as phBadge, invalidate } from "../pihole.js";
 
 export async function dnsPage(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner());
 
-  const [v4, v6, upstream, ddns] = await all([
+  const [v4, v6, upstream, ddns, phSt, phDnsCfg, phStats] = await all([
     () => api.get("/api/v1/dns/ipv4"),
     () => api.get("/api/v1/dns/ipv6"),
     () => api.get("/api/v1/dns"),
     () => api.get("/api/v1/dns/dynamic_dns_clients"),
+    () => api.get("/api/pihole/status"),
+    () => phGet("/config/dns"),
+    () => phGet("/stats/summary"),
   ]);
 
   const dns = ok(v4) ? (v4.DNS || {}) : {};
@@ -22,6 +26,54 @@ export async function dnsPage(ctx) {
   const v6cfg = ok(v6) ? v6 : {};
   const up = ok(upstream) ? (upstream.servers || {}) : {};
   const ddnsList = ok(ddns) ? (ddns.clients?.list || []) : [];
+  const ph = ok(phSt) && phSt.configured ? phSt : null;
+  const phUpstreams = ok(phDnsCfg) ? (phDnsCfg.config?.dns?.upstreams || []) : [];
+  const phQ = ok(phStats) ? ((phStats.summary || phStats).queries || {}) : {};
+
+  /* Pi-hole DNS — blocking state, upstreams, query stats (only when configured) */
+  let phCard = null;
+  if (ph) {
+    const reachable = ph.reachable !== false;
+    const blockingOn = ph.blocking === "enabled" || ph.blocking === true;
+    const toggleBtn = h("button", {
+        class: `btn small ${blockingOn ? "" : "primary"}`, type: "button",
+        disabled: !reachable,
+        onclick: async () => {
+          if (!(await confirmDialog({
+            title: blockingOn ? "Pause Pi-hole blocking?" : "Resume Pi-hole blocking?",
+            text: blockingOn
+              ? "Every device will resolve all names until blocking is resumed."
+              : "Ad and tracker blocking resumes for every device.",
+            confirmText: blockingOn ? "Pause" : "Resume",
+            danger: blockingOn,
+          }))) return;
+          try {
+            await phPost("/dns/blocking", { blocking: !blockingOn });
+            toast(blockingOn ? "Pi-hole blocking paused." : "Pi-hole blocking resumed.");
+            invalidate();
+            ctx.reload();
+          } catch (e) { toast(e.message, "bad"); }
+        },
+      }, blockingOn ? "Pause blocking" : "Resume blocking");
+    const sub = !reachable
+      ? `Pi-hole at ${ph.host} didn't answer${ph.error ? ` — ${ph.error}` : ""}`
+      : `Ad-blocking DNS${ph.version ? ` · Pi-hole ${ph.version}` : ""}`
+        + (phQ.total ? ` · ${Number(phQ.percent_blocked ?? 0).toFixed(1)}% of queries blocked` : "");
+    phCard = card({
+      title: "Pi-hole DNS", icon: "shield",
+      subtitle: sub,
+      actions: [phBadge(), refreshBtn(() => ctx.reload())],
+      children: kv([
+        ["Blocking", reachable
+          ? h("div", { class: "row" }, pill(ph.blocking || "unknown"), toggleBtn)
+          : pill("unreachable", "bad")],
+        ["Upstream resolvers", phUpstreams.length
+          ? h("span", { class: "mono" }, phUpstreams.join(", ")) : null],
+        ["Queries", phQ.total ? `${fmt.num(phQ.total)} total · ${fmt.num(phQ.blocked)} blocked` : null],
+        ["Unique domains", phQ.unique_domains ? fmt.num(phQ.unique_domains) : null],
+      ]),
+    });
+  }
 
   /* IPv4 resolver form */
   const providerOpts = [
@@ -136,7 +188,8 @@ export async function dnsPage(ctx) {
     }),
   });
 
-  view.replaceChildren(v4Form.el, h("div", { class: "grid cols-2" }, v6Form.el, upCard), ddnsCard);
+  view.replaceChildren(...(phCard ? [phCard] : []), v4Form.el,
+    h("div", { class: "grid cols-2" }, v6Form.el, upCard), ddnsCard);
 }
 
 function ddnsForm(existing, reload) {
