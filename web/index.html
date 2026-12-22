@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>F@st 5393 — Gateway</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+
+<!-- login -->
+<div id="login-screen" class="login-screen" hidden>
+  <form id="login-form" class="login-card" autocomplete="on">
+    <div class="login-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><path d="M12 20h.01"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/></svg>
+    </div>
+    <h1>Gateway login</h1>
+    <p class="muted small">Enter the password from the base sticker of your
+      F@st&nbsp;5393. It is used once to log in to the modem and never stored.</p>
+    <label class="field">
+      <span class="field-label">Password</span>
+      <span class="field-control pw-wrap">
+        <input id="login-pw" type="password" autocomplete="current-password" required>
+        <button type="button" class="pw-toggle" data-pwtoggle aria-label="Show password"></button>
+      </span>
+    </label>
+    <p id="login-error" class="login-error" role="alert"></p>
+    <button class="btn primary block" type="submit" id="login-btn">Log in</button>
+    <p class="muted tiny center">Modem UI · talks to your gateway over the local LAN only</p>
+  </form>
+</div>
+
+<!-- app shell -->
+<div id="app" hidden>
+  <aside id="sidebar" aria-label="Navigation">
+    <div class="logo">
+      <div class="logo-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><path d="M12 20h.01"/></svg>
+      </div>
+      <div class="logo-text">
+        <strong id="gw-model">Gateway</strong>
+        <span id="gw-sub">F@st 5393</span>
+      </div>
+    </div>
+    <nav id="nav"></nav>
+    <div class="side-foot">
+      <div id="side-status" class="side-status" title="WAN status"></div>
+      <div class="side-foot-row">
+        <span id="side-ip" class="mono small muted"></span>
+        <button id="btn-logout" class="btn ghost small" type="button">Log out</button>
+      </div>
+    </div>
+  </aside>
+  <div id="overlay" hidden></div>
+
+  <div id="maincol">
+    <header id="topbar">
+      <button id="btn-menu" class="icon-btn" type="button" aria-label="Toggle menu"></button>
+      <div class="topbar-title">
+        <h1 id="page-title">Dashboard</h1>
+        <span id="page-sub" class="muted small"></span>
+      </div>
+      <div class="spacer"></div>
+      <div id="topbar-actions" class="topbar-actions"></div>
+      <button id="btn-theme" class="icon-btn" type="button" aria-label="Toggle theme"></button>
+    </header>
+    <div id="reboot-banner" class="reboot-banner" hidden>
+      <span class="spinner small"></span>
+      <span id="reboot-banner-text">Gateway is rebooting…</span>
+      <button id="reboot-banner-login" class="btn small" type="button" hidden>Log in again</button>
+    </div>
+    <main id="view" class="view" tabindex="-1"></main>
+  </div>
+</div>
+
+<div id="toasts" class="toasts" aria-live="polite"></div>
+<div id="modal-root"></div>
+
+<script type="module" src="/js/app.js"></script>
+</body>
+</html>

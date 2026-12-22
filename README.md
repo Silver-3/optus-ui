@@ -1,0 +1,96 @@
+# <img src="web/favicon.svg" alt="Optus UI" width="32" height="32"> Optus UI — modern web interface for the Optus Sagemcom F@st 5393
+
+A complete replacement web UI for the gateway, built from scratch: a small
+Python stdlib proxy server plus a dependency-free single-page app (vanilla
+JS, no build step, no npm). It covers every API route documented in
+[`docs/api.md`](docs/api.md).
+
+## Run it
+
+```sh
+python3 server.py                        # http://127.0.0.1:8080
+python3 server.py --host 0.0.0.0        # reachable from the LAN
+python3 server.py --modem 192.168.0.1 --port 8080
+```
+
+Requirements: **python3 (stdlib only)** and the **openssl** binary (used for
+the sha512-crypt login step). No pip installs, no node, no build.
+
+Keep the admin password in `.env` (create it from `.env.example`; it's gitignored):
+
+```
+ADMIN_PASSWORD=...
+```
+
+The password is read once at login and never stored. Open the URL, enter the
+password, and you're in. Sessions live in the server's memory only — restarting
+`server.py` logs everyone out.
+
+## What's in it
+
+| Area | Page | Notes |
+|---|---|---|
+| Overview | Dashboard, WAN / Internet | live status cards, connection type, stats |
+| Wireless | Wi-Fi, Mesh, Cellular | 4 radios (2.4/5/guest), SSIDs, clients, band steering, WPS status, mesh topology |
+| Network | LAN / DHCP, DNS, Hosts, NAT / Forwarding | DHCP leases, resolver config, static leases, port forwards, DMZ, UPnP |
+| Security | Firewall, Parental control | firewall levels + rule table, URL filters, profiles |
+| Advanced | USB, Voice, Diagnostics | Samba/DLNA shares, VoIP lines, ping/traceroute/nslookup run *from the gateway* |
+| Maintenance | Maintenance | firmware info, NTP, LED brightness, reboot, factory reset, backup/restore |
+
+The sidebar shows live WAN/Wi-Fi status and polls every 30s. After a reboot the
+UI watches for the gateway to come back and prompts you to re-login.
+
+## Architecture
+
+```
+browser ──► server.py (static SPA + auth proxy) ──► modem REST API
+              │  · local login (challenge → sha512-crypt → session)
+              │  · per-browser sessions, cookies kept in memory
+              │  · JSON bodies → form-urlencoded (what the modem expects)
+              │  · adds CSRF header + Origin/Referer on writes
+              └  · multipart bodies passed through (backup restore)
+```
+
+- `server.py` — proxy + static server (stdlib only)
+- `web/` — the SPA: `index.html`, `css/style.css`, `js/{app,api,ui}.js`,
+  `js/pages/*.js` (one module per page)
+- `docs/api.md` — the reverse-engineered API map this UI was built from
+
+## Important caveats
+
+**Write payload format.** The router's own JS bundle is not distributed by this
+firmware (it 404s even when authenticated), so the exact field names the stock
+UI sends could not be extracted. Instead, writes mirror the *field names the
+GET endpoints return* as flat form-urlencoded objects. Nested structures are
+flattened by dropping them; every page therefore sends flat fields only. If a write is
+rejected, the gateway's error message is surfaced verbatim in the UI.
+
+**Diagnostics write routes** (`/api/v1/internet_utilities/{ping,nslookup,traceroute}_config`)
+are write-only (GET → 405) and were never probed, so the UI sends a best-guess
+body (`host`, plus `count` for ping) and polls the GET state endpoint for
+results. Raw gateway responses are shown if anything unexpected happens.
+
+**Deliberately not exposed** (unprobed and/or destructive — use the stock UI):
+
+- Firmware upload (`POST /cgi-bin/upload_firmware.cgi`) — a wrong image can
+  brick the modem
+- Wi-Fi schedule editing
+- Mesh-node reboot / factory reset
+- APN editing beyond viewing
+
+**Broken routes on this unit** (`[✗]` / `⚠` in `docs/api.md`, e.g. `BackupManagement/backupFileURL`
+GET → 500, speedtest, tcpdump) degrade gracefully: pages catch the error and
+show a note instead of crashing.
+
+## Safety
+
+- Testing was read-only: no writes, no reboots, no resets were performed
+  against the live modem, and existing NAT rules were left untouched.
+- Destructive actions (reboot, factory reset, restore) sit behind explicit
+  confirmation dialogs; factory reset additionally requires typing
+  `FACTORY RESET`.
+- The proxy binds to `127.0.0.1` by default. If you expose it with
+  `--host 0.0.0.0`, anyone on the LAN can reach the login page — the modem
+  itself rate-limits logins, but put it behind a firewall/tunnel if you don't
+  trust the LAN.
+- The modem speaks plain HTTP on the LAN; the proxy doesn't add TLS.

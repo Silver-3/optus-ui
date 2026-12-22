@@ -1,0 +1,101 @@
+// Diagnostics — ping / traceroute / nslookup run from the gateway itself.
+//
+// NOTE: the *_config write routes are write-only on this firmware (GET→405) and
+// their exact field names were never probed, so we send a best-guess flat body
+// and poll the matching GET state endpoint for results. If a tool errors, the
+// raw gateway response is shown so you can see what it expected.
+
+import { api } from "../api.js";
+import { h, icon, card, spinner, toast, formCard } from "../ui.js";
+
+const TOOLS = [
+  {
+    key: "ping", label: "Ping", icon: "pulse",
+    desc: "Check reachability and round-trip time from the gateway.",
+    field: { name: "host", label: "Host", type: "text", value: "example.com", required: true, placeholder: "Hostname or IP" },
+    extra: { name: "count", label: "Count", type: "number", value: 4, min: 1, max: 20 },
+    summary: (r) => r ? [
+      ["State", r.diagnosticsState],
+      ["Success / failure", `${r.successCount ?? 0} / ${r.failureCount ?? 0}`],
+      ["Response (min/avg/max)", `${r.minimumResponseTime ?? "?"} / ${r.averageResponseTime ?? "?"} / ${r.maximumResponseTime ?? "?"} ms`],
+    ] : null,
+  },
+  {
+    key: "nslookup", label: "DNS lookup", icon: "search",
+    desc: "Resolve a hostname using the gateway's DNS settings.",
+    field: { name: "host", label: "Hostname", type: "text", value: "example.com", required: true },
+    extra: null,
+    summary: null,
+  },
+  {
+    key: "traceroute", label: "Traceroute", icon: "route",
+    desc: "Show the path packets take to a destination.",
+    field: { name: "host", label: "Destination", type: "text", value: "example.com", required: true },
+    extra: null,
+    summary: null,
+  },
+];
+
+function resultView(tool, res) {
+  const wrap = h("div", {});
+  const sum = tool.summary ? tool.summary(res) : null;
+  if (sum) {
+    wrap.append(h("dl", { class: "kv" }, sum.flatMap(([k, v]) => [
+      h("dt", {}, k), h("dd", {}, v == null ? "—" : String(v)),
+    ])));
+  }
+  const list = res?.results_list || res?.routeHops || null;
+  if (Array.isArray(list) && list.length) {
+    wrap.append(h("pre", { class: "diag-out" }, list.map(JSON.stringify).join("\n")));
+  } else {
+    wrap.append(h("pre", { class: "diag-out" }, JSON.stringify(res, null, 2)));
+  }
+  return wrap;
+}
+
+export async function diagnosticsPage(ctx) {
+  const { view } = ctx;
+
+  const panels = TOOLS.map((t) => {
+    const outBox = h("div", { class: "diag-results" },
+      h("p", { class: "muted small", style: "margin:0 20px 18px" }, "Run the tool to see output here."));
+
+    const run = async (v) => {
+      outBox.replaceChildren(h("div", { style: "padding:0 20px 18px" }, spinner("Running…")));
+      try {
+        // kick off the run (write-only route)
+        const body = { [t.field.name]: v[t.field.name] };
+        if (t.extra) body[t.extra.name] = Number(v[t.extra.name]) || 4;
+        await api.post(`/api/v1/internet_utilities/${t.key}_config`, body);
+
+        // poll the state endpoint until it finishes or we time out
+        let last = null;
+        for (let i = 0; i < 20; i++) {
+          await new Promise(r => setTimeout(r, 1500));
+          try { last = await api.get(`/api/v1/internet_utilities/${t.key}`); } catch { /* retry */ }
+          const st = String(last?.diagnosticsState || "").toUpperCase();
+          const done = st && st !== "RUNNING" && st !== "NONE" && st !== "INIT";
+          const hasData = (last?.results_list?.length) || (last?.routeHops?.length) ||
+            ((last?.successCount ?? 0) + (last?.failureCount ?? 0) > 0);
+          if (done || hasData) break;
+        }
+        if (!last) throw new Error("No response from the gateway while polling.");
+        outBox.replaceChildren(resultView(t, last));
+        toast(`${t.label} finished.`, "ok");
+      } catch (err) {
+        outBox.replaceChildren(h("pre", { class: "diag-out" }, `Error: ${err.message}`));
+        toast(`${t.label} failed: ${err.message}`, "bad", 5000);
+      }
+    };
+
+    // build the form, then wrap it + output in one card
+    const fields = [t.field, ...(t.extra ? [t.extra] : [])];
+    const fc = formCard({ fields, submitText: "Run", onSubmit: run });
+    return card({
+      title: t.label, icon: t.icon, subtitle: t.desc,
+      children: [fc.el, outBox],
+    });
+  });
+
+  view.replaceChildren(...panels);
+}
