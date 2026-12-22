@@ -12,6 +12,8 @@ modem's REST API (see docs/api.md):
     (multipart bodies are passed through unchanged, e.g. firmware uploads)
   * records the gateway's event log to logs/gateway.log — durable history
     with a separator per boot (needs ADMIN_PASSWORD; see the System log page)
+  * optionally proxies a Pi-hole v6 API under /api/pihole/ (needs
+    PIHOLE_HOST + PIHOLE_PASSWORD in .env; see docs/pihole.md)
 
 Usage:
     python3 server.py                          # http://127.0.0.1:8080
@@ -27,6 +29,7 @@ import json
 import os
 import re
 import secrets
+import ssl
 import subprocess
 import sys
 import threading
@@ -73,6 +76,7 @@ ARGS = None        # parsed CLI args (set once in main)
 SESSIONS = {}      # sid -> Session (browser session -> modem session)
 FAILS = {}         # ip -> [timestamps] of failed logins
 RECORDER = None    # LogRecorder instance (set once in main, or None)
+PIHOLE = None      # Pihole client instance (set once in main, or None)
 LOCK = threading.Lock()
 
 MIME = {
@@ -271,6 +275,91 @@ class Modem:
         st, data, _ = self.request("GET", "/api/v1/authenticated")
         if st >= 400 or b"true" not in data:
             raise AuthFailed()
+
+
+# ---------------------------------------------------------------- pi-hole client
+class Pihole:
+    """Optional Pi-hole v6 API client (enabled by PIHOLE_HOST in .env).
+
+    Unlike the modem, Pi-hole speaks JSON natively, so request bodies and
+    replies pass through untouched. One shared session is kept here:
+    Pi-hole binds a session to the source IP, so a single server-side
+    session serves every browser and stays well under the concurrent-session
+    cap. The sid travels as an X-FTL-SID header (no cookie/CSRF dance).
+    """
+
+    def __init__(self, host, password, verify_tls=False, timeout=10):
+        self.lock = threading.Lock()     # serialises calls, guards _sid
+        self.timeout = timeout
+        self.password = password or None
+        self._sid = None
+        self.error = None
+        p = urlparse(host if "://" in host else "http://" + host)
+        if p.scheme not in ("http", "https") or not p.hostname:
+            self.error = f"invalid PIHOLE_HOST: {host!r}"
+            self.base = None
+            return
+        netloc = p.netloc.split("@")[-1]          # strip any userinfo
+        self.base = f"{p.scheme}://{netloc}"
+        self._tls = p.scheme == "https"
+        self._host = p.hostname
+        self._port = p.port or (443 if self._tls else 80)
+        self._ctx = None
+        if self._tls:
+            # Pi-hole's certificate is usually self-signed: verify only on request
+            self._ctx = (ssl.create_default_context() if verify_tls
+                         else ssl._create_unverified_context())
+
+    # -- low level
+    def _once(self, method, path, body=None):
+        """One API round trip -> (status, parsed-json-or-bytes); 0 = network error."""
+        conn = (http.client.HTTPSConnection(self._host, self._port, timeout=self.timeout,
+                                            context=self._ctx)
+                if self._tls else
+                http.client.HTTPConnection(self._host, self._port, timeout=self.timeout))
+        try:
+            headers = {"Accept": "application/json", "User-Agent": "modem-ui/1.0"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            if self._sid:
+                headers["X-FTL-SID"] = self._sid
+            conn.request(method, "/api" + path, body, headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw)
+            except ValueError:
+                return resp.status, raw
+        except (OSError, http.client.HTTPException) as e:
+            return 0, {"error": {"key": "network", "message": str(e)}}
+        finally:
+            conn.close()
+
+    def _login(self):
+        """Exchange the password for a session id; True on success."""
+        if not self.password:
+            return False
+        st, data = self._once("POST", "/auth",
+                              json.dumps({"password": self.password}).encode())
+        sid = (data.get("session") or {}).get("sid") if isinstance(data, dict) else None
+        if st == 200 and sid:
+            self._sid = sid
+            return True
+        return False
+
+    def request(self, method, path, body=None):
+        """Authenticated API call (re-login + one retry on 401).
+
+        `body` is a JSON-serialisable object or None. Returns (status, data):
+        data is parsed JSON (dict/list) or raw bytes — or (0, {"error": ...})
+        when the Pi-hole couldn't be reached at all.
+        """
+        payload = json.dumps(body).encode() if body is not None else None
+        with self.lock:
+            st, data = self._once(method, path, payload)
+            if st == 401 and self._login():
+                st, data = self._once(method, path, payload)
+        return st, data
 
 
 # ---------------------------------------------------------------- log recorder
@@ -686,6 +775,9 @@ class Handler(BaseHTTPRequestHandler):
             if path in LOCAL_API:
                 return self._local_api(method, path)
 
+            if path.startswith("/api/pihole/"):
+                return self._pihole_api(method, path)
+
             if not path.startswith(PASS_PREFIXES):
                 return self._json(404, {"error": "not found"})
             if method in ("POST", "PUT", "DELETE") and self.headers.get("X-UI") != "1":
@@ -825,6 +917,59 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(st, b"", ctype or "application/json")
         self._send(st, unwrap_single(data, ctype), ctype.split(";")[0] or "application/json")
 
+    # -- pi-hole passthrough + status
+    def _pihole_api(self, method, path):
+        if path == "/api/pihole/status" and PIHOLE is None:
+            return self._json(200, {"configured": False})
+        if PIHOLE is None:
+            return self._json(503, {"error": "Pi-hole integration not configured",
+                                    "configured": False})
+        if not self._session():
+            return self._json(401, {"error": "Not logged in"})
+        if method == "GET" and path == "/api/pihole/status":
+            return self._pihole_status()
+        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+            return self._json(405, {"error": "method not allowed"})
+        if method != "GET" and self.headers.get("X-UI") != "1":
+            return self._json(403, {"error": "missing X-UI header"})
+        parsed = urlparse(self.path)
+        sub = parsed.path[len("/api/pihole"):] or "/"
+        if parsed.query:
+            sub += "?" + parsed.query
+        raw = self._body()
+        body = None
+        if raw:
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                raise InputError("invalid JSON body")
+        st, data = PIHOLE.request(method, sub, body)
+        if st == 0:
+            msg = (data.get("error") or {}).get("message", "unreachable") \
+                if isinstance(data, dict) else str(data)
+            return self._json(502, {"error": f"Can't talk to Pi-hole: {msg}"})
+        if isinstance(data, (dict, list)):
+            return self._json(st, data)
+        return self._send(st, data or b"", "application/json")
+
+    def _pihole_status(self):
+        """Reachability + version + blocking state — gates the UI's Pi-hole cards."""
+        st, ver = PIHOLE.request("GET", "/info/version")
+        out = {"configured": True, "host": PIHOLE.base, "reachable": st != 0,
+               "version": None, "blocking": None, "error": None}
+        if st == 0:
+            out["error"] = "Pi-hole unreachable"
+        elif st in (401, 403):
+            out["error"] = "Pi-hole rejected the login - check PIHOLE_PASSWORD"
+        elif st == 200 and isinstance(ver, dict):
+            core = ((ver.get("version") or {}).get("core") or {})
+            out["version"] = ((core.get("local") or {}).get("version")
+                              or (core.get("remote") or {}).get("version"))
+        bst, bdata = PIHOLE.request("GET", "/dns/blocking")
+        if bst == 200 and isinstance(bdata, dict):
+            out["blocking"] = bdata.get("blocking")
+        return self._json(200, out)
+
 
     # -- static files
     def _static(self, path):
@@ -846,7 +991,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ARGS, RECORDER
+    global ARGS, RECORDER, PIHOLE
     load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -857,6 +1002,14 @@ def main():
                     help="modem host[:port] (default 192.168.0.1)")
     ap.add_argument("--user", default=os.environ.get("MODEM_USER", "optus"),
                     help="modem login user (default optus)")
+    ap.add_argument("--pihole", default=os.environ.get("PIHOLE_HOST"),
+                    help="Pi-hole host[:port] or URL (unset = Pi-hole integration off)")
+    ap.add_argument("--pihole-password", default=os.environ.get("PIHOLE_PASSWORD"),
+                    help="Pi-hole API password (an app password is recommended)")
+    ap.add_argument("--pihole-verify-tls", action="store_true",
+                    default=os.environ.get("PIHOLE_TLS_VERIFY", "").strip().lower()
+                    in ("1", "true", "yes", "on"),
+                    help="verify Pi-hole's TLS certificate (https only)")
     ap.add_argument("--idle", type=int, default=30,
                     help="drop proxy sessions after this many idle minutes (default 30)")
     ap.add_argument("--log-poll", type=int,
@@ -874,6 +1027,14 @@ def main():
         else:
             print("log recording disabled: set ADMIN_PASSWORD in .env (or the "
                   "environment) to record gateway history", file=sys.stderr)
+
+    if ARGS.pihole:
+        PIHOLE = Pihole(ARGS.pihole, ARGS.pihole_password, ARGS.pihole_verify_tls)
+        if PIHOLE.error:
+            print(f"pi-hole integration disabled: {PIHOLE.error}", file=sys.stderr)
+            PIHOLE = None
+        else:
+            print(f"pi-hole integration -> {PIHOLE.base}", file=sys.stderr)
 
     srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
     srv.daemon_threads = True
