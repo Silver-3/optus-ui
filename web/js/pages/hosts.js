@@ -4,6 +4,7 @@ import { api, all, ok } from "../api.js";
 import {
   h, icon, card, kv, pill, statusPill, spinner, toast, table, fmt, refreshBtn, deviceCell,
 } from "../ui.js";
+import { status as phStatus, get as phGet, badge as phBadge, agoEpoch } from "../pihole.js";
 
 function linkPill(link) {
   const l = String(link || "").toLowerCase();
@@ -15,14 +16,28 @@ export async function hostsPage(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner());
 
-  const [hosts, arp] = await all([
+  const [hosts, arp, phSt, phClients, phDnsCfg] = await all([
     () => api.get("/api/v1/hosts"),
     () => api.get("/api/v1/hosts/arp_table"),
+    () => api.get("/api/pihole/status"),
+    () => phGet("/clients"),
+    () => phGet("/config/dns"),
   ]);
 
   const list = ok(hosts) ? (hosts.hosts?.list || []) : [];
   const arpList = ok(arp) ? (arp.hosts?.list || []) : [];
   const active = list.filter(x => String(x.active) === "true");
+  const ph = ok(phSt) && phSt.configured ? phSt : null;
+  const phLive = ph && ph.reachable !== false;
+  const gwIps = new Set(list.map(x => String(x.ipaddress || "")));
+
+  /* Pi-hole local DNS records ("ip name" strings from /config/dns) */
+  const phRecords = (ok(phDnsCfg) ? (phDnsCfg.config?.dns?.hosts || []) : []).map(s => {
+    const i = String(s).indexOf(" ");
+    return i < 0 ? { ip: String(s), name: "" }
+                 : { ip: String(s).slice(0, i), name: String(s).slice(i + 1).trim() };
+  });
+  const phClientsList = ok(phClients) ? (phClients.clients || []) : [];
 
   const summary = h("div", { class: "grid auto" },
     h("div", { class: "stat" }, h("div", { class: "stat-icon ok" }, icon("check")),
@@ -60,6 +75,44 @@ export async function hostsPage(ctx) {
     }),
   });
 
+  /* Pi-hole cards (only when the integration is configured and answering) */
+  let phRecordsCard = null;
+  if (phLive && phRecords.length) {
+    phRecordsCard = card({
+      title: "DNS records", icon: "dns",
+      subtitle: `${phRecords.length} local name → address mappings held by Pi-hole`,
+      actions: [phBadge(), refreshBtn(() => ctx.reload())],
+      children: table({
+        columns: [
+          { label: "Address", render: r => h("span", { class: "mono" }, r.ip) },
+          { label: "Name", render: r => r.name || h("span", { class: "faint" }, "—") },
+          { label: "", render: r => gwIps.has(r.ip) ? pill("on gateway", "info") : null },
+        ],
+        rows: phRecords,
+      }),
+    });
+  }
+
+  let phClientsCard = null;
+  if (phLive && phClientsList.length) {
+    phClientsCard = card({
+      title: "Clients seen by Pi-hole", icon: "eye",
+      subtitle: `${phClientsList.length} devices Pi-hole has query history for`,
+      actions: [phBadge(), refreshBtn(() => ctx.reload())],
+      children: table({
+        columns: [
+          { label: "Client", render: r => h("div", {},
+              h("div", { class: "cell-main" }, r.name || r.client || "Unknown device"),
+              r.hardware?.mac ? h("div", { class: "cell-sub mono" }, r.hardware.mac) : null) },
+          { label: "IP", render: r => h("span", { class: "mono" }, r.client || r.ip || "—") },
+          { label: "Comment", render: r => r.comment || h("span", { class: "faint" }, "—") },
+          { label: "Last seen", render: r => agoEpoch(r.date_modified || r.date_added) },
+        ],
+        rows: phClientsList,
+      }),
+    });
+  }
+
   const arpCard = card({
     title: "ARP table", icon: "lan",
     subtitle: `${arpList.length} entries — MAC ↔ IP mappings currently resolved`,
@@ -74,5 +127,5 @@ export async function hostsPage(ctx) {
     }),
   });
 
-  view.replaceChildren(summary, hostsCard, arpCard);
+  view.replaceChildren(summary, hostsCard, phRecordsCard, phClientsCard, arpCard);
 }

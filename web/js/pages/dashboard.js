@@ -2,12 +2,13 @@
 
 import { api, all, ok } from "../api.js";
 import { h, icon, card, kv, statCard, pill, statusPill, fmt, spinner, toast, table, deviceCell } from "../ui.js";
+import { status as phStatus, get as phGet } from "../pihole.js";
 
 export async function dashboard(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner("Checking the gateway…"));
 
-  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing] = await all([
+  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, phSt, phStats] = await all([
     () => api.get("/api/v1/device"),
     () => api.get("/api/v1/wan/status"),
     () => api.get("/api/v1/wan/ipv4"),
@@ -18,6 +19,8 @@ export async function dashboard(ctx) {
     () => api.get("/api/v1/ntp"),
     () => api.get("/api/v1/optus/led"),
     () => api.get("/api/v1/optus/landing"),
+    () => api.get("/api/pihole/status"),
+    () => phGet("/stats/summary"),
   ]);
 
   if (!ok(dev)) {
@@ -36,6 +39,9 @@ export async function dashboard(ctx) {
   const hostList = ok(hosts) ? (hosts.hosts?.list || []) : [];
   const activeHosts = hostList.filter(x => String(x.active) === "true").length;
   const ntpInfo = ok(ntp) ? ntp.ntp : null;
+  const ph = ok(phSt) && phSt.configured ? phSt : null;
+  const phQ = ok(phStats) ? ((phStats.summary || phStats).queries || {}) : {};
+  const phBlocking = ph ? (ph.blocking === "enabled" || ph.blocking === true) : false;
 
   const statsRow = h("div", { class: "grid auto" },
     statCard({
@@ -68,6 +74,15 @@ export async function dashboard(ctx) {
       sub: `${hostList.length} known`,
       icon: "devices", tone: "accent",
     }),
+    ph ? statCard({
+      label: "Pi-hole DNS",
+      value: ph.reachable === false ? "Unreachable" : phBlocking ? "Blocking" : "Paused",
+      sub: phQ.total
+        ? `${fmt.num(phQ.blocked)} of ${fmt.num(phQ.total)} queries blocked`
+        : (ph.error || undefined),
+      icon: "shield",
+      tone: ph.reachable === false ? "bad" : phBlocking ? "ok" : "warn",
+    }) : null,
   );
 
   const sysCard = card({
