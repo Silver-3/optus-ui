@@ -1,6 +1,9 @@
 # Secrets — never commit
 .env
 
+# Recorded gateway log (server.py log recorder)
+logs/
+
 # Python
 __pycache__/
 *.py[cod]

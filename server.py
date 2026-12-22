@@ -10,6 +10,8 @@ modem's REST API (see docs/api.md):
   * forwards every /api/v1/... and /api/v2/... request with cookies + CSRF
   * converts JSON request bodies to the form-encoded format the modem expects
     (multipart bodies are passed through unchanged, e.g. firmware uploads)
+  * records the gateway's event log to logs/gateway.log — durable history
+    with a separator per boot (needs ADMIN_PASSWORD; see the System log page)
 
 Usage:
     python3 server.py                          # http://127.0.0.1:8080
@@ -29,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
 
@@ -69,6 +72,7 @@ def load_dotenv(path=None):
 ARGS = None        # parsed CLI args (set once in main)
 SESSIONS = {}      # sid -> Session (browser session -> modem session)
 FAILS = {}         # ip -> [timestamps] of failed logins
+RECORDER = None    # LogRecorder instance (set once in main, or None)
 LOCK = threading.Lock()
 
 MIME = {
@@ -88,9 +92,24 @@ MIME = {
 }
 
 # Paths the proxy handles itself (never forwarded to the modem).
-LOCAL_API = {"/api/session", "/api/login", "/api/logout"}
+LOCAL_API = {"/api/session", "/api/login", "/api/logout",
+             "/api/logs", "/api/logs/clear"}
 # Forwarding prefixes: everything else under these goes straight to the modem.
 PASS_PREFIXES = ("/api/v1/", "/api/v2/", "/cgi-bin/")
+
+# Durable gateway event log (see LogRecorder below).
+LOG_DIR = os.path.join(HERE, "logs")
+LOG_FILE = os.path.join(LOG_DIR, "gateway.log")
+LOG_MAX = 4 * 1024 * 1024       # rotate the file once it grows past this
+LOG_KEEP = 2 * 1024 * 1024      # ...while keeping at least this much history
+LOG_TAIL = 512 * 1024           # how much of the file /api/logs serves
+BOOT_MARK = "=" * 28            # decoration around the per-boot separator
+
+LOG_HEADER = [
+    "# optus-ui gateway log - recorded from the gateway's event buffer.",
+    "# The gateway itself keeps only a small ring buffer that is cleared on",
+    "# reboot; this file is the durable history. BOOT lines mark reboots.",
+]
 
 
 # ---------------------------------------------------------------- errors
@@ -254,6 +273,235 @@ class Modem:
             raise AuthFailed()
 
 
+# ---------------------------------------------------------------- log recorder
+def _dur(sec):
+    """Seconds -> "1h 12m" style string, for the synthetic WAN lines."""
+    sec = int(sec)
+    d, rem = divmod(sec, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def _unwrap_obj(data):
+    """json.loads + unwrap the one-element arrays this firmware likes."""
+    obj = json.loads(data)
+    if isinstance(obj, list) and len(obj) == 1:
+        obj = obj[0]
+    return obj
+
+
+class LogRecorder:
+    """Persist the gateway's event log to logs/gateway.log.
+
+    Every `interval` seconds this polls three read-only endpoints —
+    /api/v1/device (boot counter + uptime), /api/v1/device/log (the event
+    buffer) and /api/v1/wan/status (link state) — and appends anything new
+    to the file. "New" is the diff against the previous poll's buffer keys,
+    so the gateway's small ring buffer never causes duplicates. Every boot
+    gets a visible separator line, and WAN link transitions are recorded as
+    synthetic events — those are the "internet cut out" markers.
+    """
+
+    def __init__(self, host, user, password, interval):
+        self.host = host
+        self.user = user
+        self.password = password
+        self.interval = max(10, int(interval))
+        self.modem = None
+        self.stop = threading.Event()
+        self.status = "starting"       # surfaced by GET /api/logs
+        self.last_poll = None          # epoch of the last successful poll
+        # state below is only touched from the recorder thread
+        self.seen = set()              # buffer keys from the previous poll
+        self.last_boots = None
+        self.last_uptime = None
+        self.last_wan = None
+        self.last_wan_change = None
+        self.file_size = -1
+
+    # -- file handling ---------------------------------------------------
+    def _size(self):
+        try:
+            return os.path.getsize(LOG_FILE)
+        except OSError:
+            return -1
+
+    def _append(self, lines):
+        if not lines:
+            return
+        os.makedirs(LOG_DIR, exist_ok=True)
+        if self._size() > LOG_MAX:
+            self._rotate()
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write("".join(ln + "\n" for ln in lines))
+        self.file_size = self._size()
+
+    def _rotate(self):
+        """Keep the tail of an over-large file, cutting at a BOOT line if possible."""
+        try:
+            with open(LOG_FILE, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            return
+        cut = len(text) - LOG_KEEP
+        if cut <= 0:
+            return
+        tail = text[cut:]
+        m = re.search(r"\n" + re.escape(BOOT_MARK), tail)
+        if m:
+            nl = tail.find("\n", m.end())
+            keep = tail[nl + 1:] if nl >= 0 else ""
+        else:
+            nl = tail.find("\n")
+            keep = tail[nl + 1:] if nl >= 0 else ""
+        if not keep:
+            return
+        try:
+            with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as fh:
+                fh.write(f"# ...earlier history truncated - log exceeded {LOG_MAX // 1048576} MB...\n")
+                fh.write(keep)
+            os.replace(LOG_FILE + ".tmp", LOG_FILE)
+        except OSError:
+            pass
+
+    # -- poll cycle -------------------------------------------------------
+    def poll_once(self):
+        if self.modem is None:
+            self.modem = Modem(self.host, self.user)
+            self.modem.login(self.password)
+
+        _, data, _ = self.modem.call("GET", "/api/v1/device")
+        dev = _unwrap_obj(data)
+        dev = dev.get("device", dev) if isinstance(dev, dict) else {}
+
+        _, data, _ = self.modem.call("GET", "/api/v1/device/log")
+        buf = _unwrap_obj(data)
+        entries = buf.get("log", []) if isinstance(buf, dict) else []
+        if not isinstance(entries, list):
+            entries = []
+
+        _, data, _ = self.modem.call("GET", "/api/v1/wan/status")
+        try:
+            wan = _unwrap_obj(data)
+            if not isinstance(wan, dict):
+                wan = {}
+        except ValueError:
+            wan = {}
+
+        # The file may have been cleared underneath us (POST /api/logs/clear):
+        # start over — re-record the current buffer under a fresh BOOT line.
+        size = self._size()
+        fresh = size < 0 or (self.file_size >= 0 and size < self.file_size)
+        if fresh:
+            self.seen = set()
+            if size < 0:
+                self._append(LOG_HEADER)
+        self._check_boot(dev, force=fresh)
+        self._record_entries(entries)
+        self._check_wan(wan)
+        self.last_poll = time.time()
+        self.status = "ok"
+
+    def _check_boot(self, dev, force=False):
+        boots = dev.get("numberofboots")
+        up = dev.get("uptime")
+        up = up if isinstance(up, (int, float)) else None
+        rebooted = (self.last_boots is not None and
+                    (boots != self.last_boots or
+                     (up is not None and self.last_uptime is not None
+                      and up < self.last_uptime - 120)))
+        if force or self.last_boots is None or rebooted:
+            # Approximate the boot instant: the gateway's own clock minus uptime.
+            # NB: this firmware's "now" field carries a Z suffix but is actually
+            # the gateway's LOCAL wall time (the stock UI labels it "local
+            # time"), so parse it as naive-local, not UTC.
+            epoch = time.time()
+            now_s = dev.get("now")
+            if isinstance(now_s, str):
+                try:
+                    epoch = datetime.strptime(now_s, "%Y-%m-%dT%H:%M:%SZ").timestamp()
+                except ValueError:
+                    pass
+            when = datetime.fromtimestamp(epoch - (up or 0))
+            self._append([self._boot_line(boots, when)])
+            if rebooted:
+                self.seen = set()   # the gateway cleared its buffer on reboot
+        self.last_boots = boots
+        self.last_uptime = up
+
+    @staticmethod
+    def _boot_line(boots, when):
+        label = f"BOOT {boots}" if boots is not None else "BOOT"
+        if when:
+            label += f" · {when:%Y-%m-%d %H:%M:%S}"
+        return f"{BOOT_MARK} {label} {BOOT_MARK}"
+
+    def _record_entries(self, entries):
+        current, lines = set(), []
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            date = str(e.get("date", "?"))
+            mod = str(e.get("module", "?"))
+            param = str(e.get("param", ""))
+            key = (date, mod, param)
+            current.add(key)
+            if key in self.seen:
+                continue
+            level = str(e.get("log") or "info")
+            lines.append(f"{date}  {level:<7}  {mod:<6}| {param}")
+        self.seen = current
+        self._append(lines)
+
+    def _check_wan(self, wan):
+        status = str(wan.get("status", "?"))
+        try:
+            lc = int(wan.get("lastchange"))
+        except (TypeError, ValueError):
+            lc = None
+        if self.last_wan is None:
+            self.last_wan, self.last_wan_change = status, lc
+            return
+        if status == self.last_wan:
+            self.last_wan_change = lc
+            return
+        # Link transition — the marker for "the internet cut out".
+        if status.lower() == "down":
+            level = "err"
+            msg = (f"Link went DOWN (was Up for ~{_dur(self.last_wan_change)})"
+                   if isinstance(self.last_wan_change, int) else "Link went DOWN")
+        else:
+            level = "info"
+            msg = (f"Link came back UP (was down ~{_dur(self.last_wan_change)})"
+                   if isinstance(self.last_wan_change, int) else "Link came back UP")
+        now = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+        self._append([f"{now}  {level:<7}  WAN   | {msg}"])
+        self.last_wan, self.last_wan_change = status, lc
+
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self.poll_once()
+            except AuthFailed:
+                self.status = "stopped: modem rejected ADMIN_PASSWORD"
+                print("log recorder: modem rejected the password — recording stopped",
+                      file=sys.stderr)
+                return
+            except AuthExpired:
+                self.modem = None       # log in again on the next cycle
+                self.status = "session expired — re-logging in"
+            except (ModemError, OSError, ValueError, http.client.HTTPException) as e:
+                self.status = f"error: {e}"
+            self.stop.wait(self.interval)
+
+
 # ---------------------------------------------------------------- HTTP server
 class Session:
     def __init__(self, modem):
@@ -384,7 +632,47 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True},
                               [("Set-Cookie", "sid=; Max-Age=0; Path=/")])
 
+        if method == "GET" and path == "/api/logs":
+            if not self._session():
+                return self._json(401, {"error": "Not logged in"})
+            return self._logs()
+
+        if method == "POST" and path == "/api/logs/clear":
+            if not self._session():
+                return self._json(401, {"error": "Not logged in"})
+            try:
+                with open(LOG_FILE, "w", encoding="utf-8"):
+                    pass  # truncate; the recorder re-initialises on its next poll
+            except OSError:
+                pass  # nothing recorded yet
+            return self._json(200, {"ok": True})
+
         self._json(404, {"error": "not found"})
+
+    def _logs(self):
+        """The recorded gateway log (tail of logs/gateway.log) + recorder state."""
+        text, truncated, size = "", False, 0
+        try:
+            size = os.path.getsize(LOG_FILE)
+            with open(LOG_FILE, "rb") as fh:
+                if size > LOG_TAIL:
+                    fh.seek(size - LOG_TAIL)
+                    fh.readline()          # drop the partial first line
+                    truncated = True
+                text = fh.read().decode("utf-8", "replace")
+        except OSError:
+            size, text = 0, ""
+        rec = RECORDER
+        return self._json(200, {
+            "recording": rec is not None,
+            "status": rec.status if rec else "off",
+            "interval": rec.interval if rec else 0,
+            "last_poll": rec.last_poll if rec else None,
+            "path": os.path.relpath(LOG_FILE, HERE),
+            "size": size,
+            "truncated": truncated,
+            "text": text,
+        })
 
     def _login(self):
         ip = self.client_address[0]
@@ -462,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ARGS
+    global ARGS, RECORDER
     load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -475,7 +763,21 @@ def main():
                     help="modem login user (default optus)")
     ap.add_argument("--idle", type=int, default=30,
                     help="drop proxy sessions after this many idle minutes (default 30)")
+    ap.add_argument("--log-poll", type=int,
+                    default=int(os.environ.get("LOG_POLL", "60")),
+                    help="record the gateway log to logs/gateway.log every N "
+                         "seconds (0 disables; needs ADMIN_PASSWORD)")
     ARGS = ap.parse_args()
+
+    if ARGS.log_poll > 0:
+        pw = os.environ.get("ADMIN_PASSWORD") or os.environ.get("MODEM_PASSWORD")
+        if pw and pw != "change-me":
+            RECORDER = LogRecorder(ARGS.modem, ARGS.user, pw, ARGS.log_poll)
+            threading.Thread(target=RECORDER.run, name="log-recorder",
+                             daemon=True).start()
+        else:
+            print("log recording disabled: set ADMIN_PASSWORD in .env (or the "
+                  "environment) to record gateway history", file=sys.stderr)
 
     srv = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
     srv.daemon_threads = True

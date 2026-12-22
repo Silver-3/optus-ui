@@ -38,11 +38,24 @@ password, and you're in. Sessions live in the server's memory only — restartin
 | Wireless | Wi-Fi, Mesh, Cellular | 4 radios (2.4/5/guest), SSIDs, clients, band steering, WPS status, mesh topology |
 | Network | LAN / DHCP, DNS, Hosts, NAT / Forwarding | DHCP leases, resolver config, static leases, port forwards, DMZ, UPnP |
 | Security | Firewall, Parental control | firewall levels + rule table, URL filters, profiles |
-| Advanced | USB, Voice, Diagnostics | Samba/DLNA shares, VoIP lines, ping/traceroute/nslookup run *from the gateway* |
+| Advanced | USB, Voice, Diagnostics, System log | Samba/DLNA shares, VoIP lines, ping/traceroute/nslookup run *from the gateway*, recorded event-log history |
 | Maintenance | Maintenance | firmware info, NTP, LED brightness, reboot, factory reset, backup/restore |
 
 The sidebar shows live WAN/Wi-Fi status and polls every 30s. After a reboot the
 UI watches for the gateway to come back and prompts you to re-login.
+
+## System log (durable event history)
+
+The gateway only keeps a small event buffer that is **cleared on every reboot**,
+so it can't answer "why did the internet drop last night?". With `ADMIN_PASSWORD`
+set, `server.py` runs a background **log recorder** that polls the gateway and
+appends anything new to `logs/gateway.log` (gitignored). Each boot gets a
+visible `==== BOOT n ====` separator, and WAN link up/down transitions are
+recorded as synthetic events — the markers for an outage. The **System log**
+page renders that file with level/text filtering; when recording is off it falls
+back to the gateway's live buffer. Recording interval is `LOG_POLL` seconds
+(default 60; `0` disables, or `--log-poll`). The file rotates itself once it
+passes 4 MB.
 
 ## Architecture
 
@@ -55,9 +68,10 @@ browser ──► server.py (static SPA + auth proxy) ──► modem REST API
               └  · multipart bodies passed through (backup restore)
 ```
 
-- `server.py` — proxy + static server (stdlib only)
+- `server.py` — proxy + static server + background log recorder (stdlib only)
 - `web/` — the SPA: `index.html`, `css/style.css`, `js/{app,api,ui}.js`,
   `js/pages/*.js` (one module per page)
+- `logs/gateway.log` — the recorded event history (created at runtime, gitignored)
 - `docs/api.md` — the reverse-engineered API map this UI was built from
 
 ## Important caveats

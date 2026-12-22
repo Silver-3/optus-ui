@@ -16,6 +16,7 @@ import { hostsPage } from "./pages/hosts.js";
 import { usbPage } from "./pages/usb.js";
 import { voicePage } from "./pages/voice.js";
 import { diagnosticsPage } from "./pages/diagnostics.js";
+import { logsPage } from "./pages/logs.js";
 import { meshPage } from "./pages/mesh.js";
 import { maintenancePage } from "./pages/maintenance.js";
 
@@ -34,11 +35,12 @@ const PAGES = {
   usb:        { title: "USB storage",      sub: "Attached drives and shares",      icon: "usb",     group: "Advanced", fn: usbPage },
   voice:      { title: "Voice / Phone",    sub: "VoIP lines and phones",           icon: "phone",   group: "Advanced", fn: voicePage },
   diagnostics:{ title: "Diagnostics",      sub: "Ping, traceroute, stats, logs",   icon: "pulse",   group: "Advanced", fn: diagnosticsPage },
+  logs:       { title: "System log",       sub: "Recorded gateway event history",  icon: "log",     group: "Advanced", fn: logsPage },
   maintenance:{ title: "Maintenance",      sub: "Reboot, backup, firmware, password", icon: "wrench", group: "Advanced", fn: maintenancePage },
 };
 
 const ORDER = ["dashboard", "wan", "wifi", "mesh", "cellular", "lan", "dns", "hosts",
-               "nat", "firewall", "parental", "usb", "voice", "diagnostics", "maintenance"];
+               "nat", "firewall", "parental", "usb", "voice", "diagnostics", "logs", "maintenance"];
 
 const $ = (id) => document.getElementById(id);
 const view = $("view");
