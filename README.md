@@ -16,10 +16,14 @@ python3 server.py --modem 192.168.0.1 --port 8080
 Requirements: **python3 (stdlib only)** and the **openssl** binary (used for
 the sha512-crypt login step). No pip installs, no node, no build.
 
-Keep the admin password in `.env` (create it from `.env.example`; it's gitignored):
+Keep the admin password in `.env` (create it from `.env.example`; it's
+gitignored) — `server.py` loads it automatically, and `UI_HOST`, `UI_PORT`,
+`MODEM_HOST` and `MODEM_USER` can be set there too (real environment
+variables and CLI flags take precedence):
 
 ```
 ADMIN_PASSWORD=...
+UI_HOST=0.0.0.0        # e.g. to expose the UI on the LAN
 ```
 
 The password is read once at login and never stored. Open the URL, enter the

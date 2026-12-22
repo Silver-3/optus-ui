@@ -35,6 +35,37 @@ from urllib.parse import quote, unquote, urlencode, urlparse
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(HERE, "web")
 
+
+def load_dotenv(path=None):
+    """Load KEY=VALUE pairs from the project's .env into os.environ.
+
+    Precedence: CLI flags > real environment variables > .env > defaults.
+    Comments (#) and blank lines are ignored; surrounding quotes and inline
+    comments ("KEY=value  # note") are handled. A missing file is fine.
+    """
+    path = path or os.path.join(HERE, ".env")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        else:
+            value = re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+        os.environ.setdefault(key, value)
+
+
 ARGS = None        # parsed CLI args (set once in main)
 SESSIONS = {}      # sid -> Session (browser session -> modem session)
 FAILS = {}         # ip -> [timestamps] of failed logins
@@ -432,6 +463,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     global ARGS
+    load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default=os.environ.get("UI_HOST", "127.0.0.1"),
