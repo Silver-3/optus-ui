@@ -12,3 +12,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.swp
+
+# Sweep scratch area (planning-skill working memory: progress.md, snippets/,
+# out/) — never repo content
+test/
