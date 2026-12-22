@@ -297,6 +297,45 @@ def _unwrap_obj(data):
     return obj
 
 
+# Lines the recorder itself writes (see _record_entries / _boot_line). Used to
+# rebuild dedupe state from an existing log file on startup, and to collapse
+# duplicate BOOT sections left behind by the pre-fix restart behaviour.
+_BOOT_LINE_RE = re.compile(r"^" + re.escape(BOOT_MARK) + r"\s+BOOT(?:\s+(\d+))?")
+_ENTRY_LINE_RE = re.compile(r"^(\S+)\s+(\w+)\s+(\S+)\s+\|\s?(.*)$")
+
+
+def _dedup_boot_sections(lines):
+    """Collapse consecutive BOOT sections that share a boot number.
+
+    The gateway's boot counter only ever increases, so two adjacent sections
+    with the same number are the same boot recorded twice (the artefact the
+    restart bug produced). Keep the last of each run. Sections with no boot
+    number are passed through untouched — they can't be reliably identified.
+    """
+    boot_idx = [i for i, ln in enumerate(lines) if _BOOT_LINE_RE.match(ln)]
+    if len(boot_idx) < 2:
+        return lines
+    sections = []                       # (boot_number, section_lines)
+    for k, bi in enumerate(boot_idx):
+        end = boot_idx[k + 1] if k + 1 < len(boot_idx) else len(lines)
+        m = _BOOT_LINE_RE.match(lines[bi])
+        sections.append((m.group(1) if m else None, lines[bi:end]))
+    out = lines[:boot_idx[0]]           # any preamble (e.g. the header)
+    i = 0
+    while i < len(sections):
+        num = sections[i][0]
+        if num is None:
+            out.extend(sections[i][1])
+            i += 1
+            continue
+        j = i + 1
+        while j < len(sections) and sections[j][0] == num:
+            j += 1
+        out.extend(sections[j - 1][1])  # keep the last of the run
+        i = j
+    return out
+
+
 class LogRecorder:
     """Persist the gateway's event log to logs/gateway.log.
 
@@ -325,6 +364,7 @@ class LogRecorder:
         self.last_wan = None
         self.last_wan_change = None
         self.file_size = -1
+        self._state_loaded = False     # _load_state() runs once, before poll 1
 
     # -- file handling ---------------------------------------------------
     def _size(self):
@@ -372,7 +412,63 @@ class LogRecorder:
             pass
 
     # -- poll cycle -------------------------------------------------------
+    def _load_state(self):
+        """Resume recording from an existing log file instead of re-recording it.
+
+        The dedupe/boot state lives in memory, so without this every restart of
+        server.py would re-append the gateway's whole current buffer under a
+        new BOOT separator (and would do so again on every restart). Read the
+        tail of the file, recover the last BOOT number and the events already
+        recorded after it, and carry on from there. As a one-off clean-up this
+        also collapses duplicate BOOT sections the pre-fix behaviour left
+        behind — but only when the whole file fit in the tail window, so a
+        large file is never rewritten from a partial read.
+        """
+        try:
+            size = os.path.getsize(LOG_FILE)
+            with open(LOG_FILE, "rb") as fh:
+                if size > LOG_TAIL:
+                    fh.seek(size - LOG_TAIL)
+                    fh.readline()          # drop a possible partial first line
+                lines = fh.read().decode("utf-8", "replace").split("\n")
+        except OSError:
+            self.file_size = self._size()
+            return
+
+        if size <= LOG_TAIL:               # whole file read -> safe to clean up
+            deduped = _dedup_boot_sections(lines)
+            if deduped != lines:
+                try:
+                    tmp = LOG_FILE + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(deduped))
+                    os.replace(tmp, LOG_FILE)
+                    lines = deduped
+                except OSError:
+                    pass
+
+        last_boot = None                   # index of the most recent BOOT line
+        for i, ln in enumerate(lines):
+            if _BOOT_LINE_RE.match(ln):
+                last_boot = i
+        boot_num = None
+        if last_boot is not None:
+            m = _BOOT_LINE_RE.match(lines[last_boot])
+            boot_num = int(m.group(1)) if (m and m.group(1)) else None
+        seen = set()
+        start = last_boot + 1 if last_boot is not None else 0
+        for ln in lines[start:]:
+            m = _ENTRY_LINE_RE.match(ln)
+            if m:
+                seen.add((m.group(1), m.group(3), m.group(4)))
+        self.last_boots = boot_num
+        self.seen = seen
+        self.file_size = self._size()      # after any clean-up rewrite
+
     def poll_once(self):
+        if not self._state_loaded:
+            self._load_state()
+            self._state_loaded = True
         if self.modem is None:
             self.modem = Modem(self.host, self.user)
             self.modem.login(self.password)
