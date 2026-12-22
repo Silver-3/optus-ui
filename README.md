@@ -1,4 +1,4 @@
-# <img src="web/favicon.svg" alt="Optus UI" width="32" height="32"> Optus UI — modern web interface for the Optus Sagemcom F@st 5393
+# <img src="web/favicon.svg" alt="Optus UI" width="32" height="32"> Optus UI
 
 A complete replacement web UI for the gateway, built from scratch: a small
 Python stdlib proxy server plus a dependency-free single-page app (vanilla
