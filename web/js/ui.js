@@ -128,17 +128,35 @@ export function pill(text, tone) {
 }
 export function statusPill(s) { return pill(String(s ?? "—").toUpperCase()); }
 
-/* Device name cell for host lists: friendly hostname as the main line, MAC
-   underneath. This firmware fills `hostname` with the MAC itself when there is
-   no friendly name, so skip any name equal to the MAC to avoid showing it twice. */
-export function deviceCell(r) {
-  const mac = String(r?.macaddress || "");
-  const macLc = mac.toLowerCase();
-  const name = [r?.friendlyHostname, r?.hostname]
-    .map(s => String(s ?? "").trim())
+/* Device name for a host-list row, in priority order:
+     1. a Pi-hole local DNS record for the IP (names?.byIp) — the names users
+        deliberately assign to IPs, so they win over anything automatic
+     2. the gateway's own friendlyHostname / hostname
+     3. a Pi-hole client name for the MAC (names?.byMac) — fallback when the
+        gateway never learned one (e.g. Pi-hole's DHCP serves the device)
+   `names` is the optional { byIp, byMac } lookup from pihole.js deviceMaps().
+   This firmware fills `hostname` with the MAC itself when there is no
+   friendly name, so any name equal to the MAC is skipped to avoid showing
+   it twice. */
+export function deviceName(r, names = null) {
+  const macLc = String(r?.macaddress || "").trim().toLowerCase();
+  const clean = s => String(s ?? "").trim();
+  return [
+      names?.byIp?.get(clean(r?.ipaddress).toLowerCase()),
+      r?.friendlyHostname,
+      r?.hostname,
+      names?.byMac?.get(macLc),
+    ]
+    .map(clean)
     .find(s => s && s.toLowerCase() !== macLc) || "";
+}
+
+/* Device name cell for host lists: friendly hostname as the main line, MAC
+   underneath (see deviceName for where the name comes from). */
+export function deviceCell(r, names = null) {
+  const mac = String(r?.macaddress || "");
   return h("div", {},
-    h("div", { class: "cell-main" }, name || "Unknown device"),
+    h("div", { class: "cell-main" }, deviceName(r, names) || "Unknown device"),
     mac ? h("div", { class: "cell-sub mono" }, mac) : null);
 }
 

@@ -63,8 +63,12 @@ If you run a [Pi-hole](https://pi-hole.net) as your DNS server, `server.py` can
 fold it into the UI: DHCP leases on the LAN page, a blocking toggle + upstream
 resolvers + query stats on the DNS page, Pi-hole's local DNS records and known
 clients on the Hosts page, and a blocking/query stat card on the Dashboard.
-Everything Pi-hole-fed is marked with a **Pi-hole** pill, and a Pi-hole outage
-never breaks a page — the cards just disappear or show a warning.
+Pi-hole's local DNS records (and client names) also name the devices in the
+gateway's device lists — the gateway never learns the hostnames of devices
+Pi-hole's DHCP serves — and Pi-hole's lease table corrects the Hosts page's
+lease-type column. Everything Pi-hole-fed is marked with a **Pi-hole** pill,
+and a Pi-hole outage never breaks a page — the cards just disappear or show a
+warning.
 
 It's off until you set `PIHOLE_HOST` (and `PIHOLE_PASSWORD`) in `.env`. One
 write is exposed — pause/resume DNS blocking, behind a confirm dialog. Full

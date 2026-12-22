@@ -55,3 +55,53 @@ export function agoEpoch(sec) {
   const d = new Date(Number(sec) * 1000);
   return isNaN(d.getTime()) ? "—" : fmt.ago(d.toISOString());
 }
+
+/* Build ip/mac lookups from Pi-hole data so device lists can name (and
+   correctly type) devices the gateway itself knows nothing about:
+
+     byIp, byMac        friendly names. Pi-hole local DNS records ("ip name"
+                        strings from /config/dns) are indexed first — those are
+                        the names users deliberately assign to IPs — then
+                        client names from /clients fill the gaps. The gateway
+                        never learns either, so without them devices Pi-hole
+                        serves show as "Unknown device".
+     leasedIp, leasedMac  addresses served by Pi-hole's DHCP server
+                        (/dhcp/leases). Device lists use these to show the
+                        real lease source instead of trusting the gateway's
+                        own (often static-looking) type field.
+
+   Every argument is a raw API response and may be missing or an error object
+   ({__error}); missing data simply means fewer names. Keys are lowercased. */
+export function deviceMaps(dnsCfg, clientsData, leasesData) {
+  const byIp = new Map();     // "192.168.1.20" -> "living-tv"
+  const byMac = new Map();    // "aa:bb:cc:dd:ee:ff" -> name
+  const leasedIp = new Set();
+  const leasedMac = new Set();
+  const put = (map, key, val) => {
+    const k = String(key ?? "").trim().toLowerCase();
+    const v = String(val ?? "").trim();
+    if (k && v && !map.has(k)) map.set(k, v);   // first source wins
+  };
+
+  // local DNS records — first token is the IP, the rest the name
+  for (const s of dnsCfg?.config?.dns?.hosts || []) {
+    const str = String(s).trim();
+    const sp = str.indexOf(" ");
+    if (sp < 0) continue;
+    put(byIp, str.slice(0, sp), str.slice(sp + 1));
+  }
+  // clients — name per MAC, and per IP when the API carries one
+  for (const c of clientsData?.clients || []) {
+    put(byMac, c.hardware?.mac, c.name);
+    for (const k of [c.client, c.ip]) {
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(String(k ?? "").trim())) put(byIp, k, c.name);
+    }
+  }
+  // DHCP leases — which addresses Pi-hole's server is handing out
+  for (const l of leasesData?.leases || []) {
+    if (l.ip) leasedIp.add(String(l.ip).trim());
+    if (l.hwaddr) leasedMac.add(String(l.hwaddr).trim().toLowerCase());
+  }
+
+  return { byIp, byMac, leasedIp, leasedMac };
+}

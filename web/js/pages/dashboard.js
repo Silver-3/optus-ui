@@ -2,13 +2,13 @@
 
 import { api, all, ok } from "../api.js";
 import { h, icon, card, kv, statCard, pill, statusPill, fmt, spinner, toast, table, deviceCell } from "../ui.js";
-import { status as phStatus, get as phGet } from "../pihole.js";
+import { status as phStatus, get as phGet, deviceMaps } from "../pihole.js";
 
 export async function dashboard(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner("Checking the gateway…"));
 
-  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, phSt, phStats] = await all([
+  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, phSt, phStats, phDnsCfg, phClients] = await all([
     () => api.get("/api/v1/device"),
     () => api.get("/api/v1/wan/status"),
     () => api.get("/api/v1/wan/ipv4"),
@@ -21,6 +21,8 @@ export async function dashboard(ctx) {
     () => api.get("/api/v1/optus/landing"),
     () => api.get("/api/pihole/status"),
     () => phGet("/stats/summary"),
+    () => phGet("/config/dns"),
+    () => phGet("/clients"),
   ]);
 
   if (!ok(dev)) {
@@ -42,6 +44,9 @@ export async function dashboard(ctx) {
   const ph = ok(phSt) && phSt.configured ? phSt : null;
   const phQ = ok(phStats) ? ((phStats.summary || phStats).queries || {}) : {};
   const phBlocking = ph ? (ph.blocking === "enabled" || ph.blocking === true) : false;
+  // Pi-hole names for devices the gateway has no hostname for (DNS records
+  // first, then client names) — empty lookups when Pi-hole is off/down.
+  const maps = deviceMaps(phDnsCfg, phClients, null);
 
   const statsRow = h("div", { class: "grid auto" },
     statCard({
@@ -105,7 +110,7 @@ export async function dashboard(ctx) {
     title: "Recently seen devices", icon: "devices",
     children: table({
       columns: [
-        { label: "Device", render: r => deviceCell(r) },
+        { label: "Device", render: r => deviceCell(r, maps) },
         { label: "IP", key: "ipaddress", cls: "mono" },
         { label: "Link", render: r => pill(r.link || "—") },
         { label: "Last seen", render: r => fmt.ago(r.lastseen) },

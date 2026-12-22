@@ -4,7 +4,7 @@ import { api, all, ok } from "../api.js";
 import {
   h, icon, card, kv, pill, statusPill, spinner, toast, table, fmt, refreshBtn, deviceCell,
 } from "../ui.js";
-import { status as phStatus, get as phGet, badge as phBadge, agoEpoch } from "../pihole.js";
+import { status as phStatus, get as phGet, badge as phBadge, agoEpoch, deviceMaps } from "../pihole.js";
 
 function linkPill(link) {
   const l = String(link || "").toLowerCase();
@@ -16,12 +16,13 @@ export async function hostsPage(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner());
 
-  const [hosts, arp, phSt, phClients, phDnsCfg] = await all([
+  const [hosts, arp, phSt, phClients, phDnsCfg, phLeases] = await all([
     () => api.get("/api/v1/hosts"),
     () => api.get("/api/v1/hosts/arp_table"),
     () => api.get("/api/pihole/status"),
     () => phGet("/clients"),
     () => phGet("/config/dns"),
+    () => phGet("/dhcp/leases"),
   ]);
 
   const list = ok(hosts) ? (hosts.hosts?.list || []) : [];
@@ -38,6 +39,12 @@ export async function hostsPage(ctx) {
                  : { ip: String(s).slice(0, i), name: String(s).slice(i + 1).trim() };
   });
   const phClientsList = ok(phClients) ? (phClients.clients || []) : [];
+
+  /* Name + lease lookups from Pi-hole: the gateway has no hostnames for
+     devices Pi-hole's DHCP serves, and its type field mislabels them as
+     static — DNS records and client names fill the gap, the lease table
+     corrects the type. Empty maps when Pi-hole is off/unreachable. */
+  const maps = deviceMaps(phDnsCfg, phClients, phLeases);
 
   const summary = h("div", { class: "grid auto" },
     h("div", { class: "stat" }, h("div", { class: "stat-icon ok" }, icon("check")),
@@ -60,10 +67,20 @@ export async function hostsPage(ctx) {
     actions: [refreshBtn(() => ctx.reload())],
     children: table({
       columns: [
-        { label: "Device", render: r => deviceCell(r) },
+        { label: "Device", render: r => deviceCell(r, maps) },
         { label: "IP address", render: r => h("span", { class: "mono" }, r.ipaddress || "—") },
         { label: "Connection", render: r => linkPill(r.link) },
-        { label: "Type", render: r => pill(r.type === "STATIC" ? "static lease" : "dynamic", r.type === "STATIC" ? "info" : "muted") },
+        { label: "Type", render: r => {
+            // Pi-hole's lease table is the truth for devices it serves — the
+            // gateway labels them static even though Pi-hole's DHCP is leasing.
+            const ip = String(r.ipaddress || "").trim();
+            const mac = String(r.macaddress || "").trim().toLowerCase();
+            if (maps.leasedIp.has(ip) || maps.leasedMac.has(mac)) {
+              return pill("DHCP · Pi-hole", "info");
+            }
+            return pill(r.type === "STATIC" ? "static lease" : "dynamic",
+                        r.type === "STATIC" ? "info" : "muted");
+          } },
         { label: "Signal", render: r => {
             const rssi = Number(r.wireless?.rssi0 || 0);
             return rssi ? `${rssi} dBm` : h("span", { class: "faint" }, "—");
