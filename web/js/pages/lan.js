@@ -5,6 +5,7 @@ import {
   h, icon, card, kv, statCard, pill, statusPill, fmt, spinner, toast, table,
   note, formCard, confirmDialog, refreshBtn, modal,
 } from "../ui.js";
+import { status as phStatus, get as phGet, badge as phBadge, agoEpoch } from "../pihole.js";
 
 function leaseRows(data) {
   if (!ok(data)) return [];
@@ -15,11 +16,13 @@ export async function lanPage(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner());
 
-  const [dhcp, leases, clients, stats] = await all([
+  const [dhcp, leases, clients, stats, phSt, phLeases] = await all([
     () => api.get("/api/v1/dhcp"),
     () => api.get("/api/v1/dhcp/leases"),
     () => api.get("/api/v1/dhcp/clients"),
     () => api.get("/api/v1/lan/stats"),
+    () => api.get("/api/pihole/status"),
+    () => phGet("/dhcp/leases"),
   ]);
 
   const d = ok(dhcp) ? (dhcp.dhcp || {}) : {};
@@ -28,6 +31,8 @@ export async function lanPage(ctx) {
   const clientList = leaseRows(clients);
   const lanMac = ok(stats) ? stats.lan?.macaddress : null;
   const ports = ok(stats) ? (stats.lan?.interfaces || []) : [];
+  const ph = ok(phSt) && phSt.configured ? phSt : null;
+  const phLeaseList = ok(phLeases) ? (phLeases.leases || []) : [];
 
   /* DHCP server form */
   const dhcpForm = formCard({
@@ -115,6 +120,31 @@ export async function lanPage(ctx) {
     ],
   });
 
+  /* Pi-hole DHCP leases (only when the integration is configured) */
+  let phCard = null;
+  if (ph) {
+    const phSub = ph.reachable === false
+      ? `Pi-hole at ${ph.host} didn't answer${ph.error ? ` — ${ph.error}` : ""}`
+      : `${phLeaseList.length} lease${phLeaseList.length === 1 ? "" : "s"} held by Pi-hole's DHCP server`
+        + (ph.version ? ` · Pi-hole ${ph.version}` : "");
+    phCard = card({
+      title: "DHCP leases", icon: "clock",
+      subtitle: phSub,
+      actions: [phBadge(), refreshBtn(() => ctx.reload())],
+      children: ph.reachable === false
+        ? note(`Can't reach the Pi-hole — showing gateway data only.`, "warn")
+        : table({
+            columns: [
+              { label: "IP", render: r => h("span", { class: "mono" }, r.ip || "—") },
+              { label: "MAC", render: r => h("span", { class: "mono" }, String(r.hwaddr || "").toUpperCase() || "—") },
+              { label: "Hostname", render: r => r.name || h("span", { class: "faint" }, "—") },
+              { label: "Expires", render: r => agoEpoch(r.expires) },
+            ],
+            rows: phLeaseList,
+          }),
+    });
+  }
+
   /* LAN ports */
   const portsCard = card({
     title: "LAN ports", icon: "lan",
@@ -131,7 +161,8 @@ export async function lanPage(ctx) {
     }),
   });
 
-  view.replaceChildren(dhcpForm.el, h("div", { class: "grid cols-2" }, leasesCard, reservedCard), portsCard);
+  view.replaceChildren(dhcpForm.el, h("div", { class: "grid cols-2" }, leasesCard, reservedCard),
+    ...(phCard ? [phCard] : []), portsCard);
 }
 
 function addReserved(reload) {

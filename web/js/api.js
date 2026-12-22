@@ -17,7 +17,12 @@ function fireUnauthorized() { for (const fn of unauthorizedHandlers) fn(); }
 function errMsg(data) {
   if (data == null) return null;
   if (typeof data === "string") return data.slice(0, 300) || null;
-  if (data.error) return String(data.error);
+  if (data.error) {
+    // our proxy sends {error:"string"}; Pi-hole sends {error:{key,message,hint}}
+    return typeof data.error === "string"
+      ? (data.error.slice(0, 300) || null)
+      : (data.error.message || String(data.error.key || data.error));
+  }
   try {
     const errs = data?.exception?.errors;
     if (Array.isArray(errs) && errs.length) {
