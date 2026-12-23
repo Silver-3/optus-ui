@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlencode, urlparse
@@ -718,10 +719,13 @@ class InternetWatchdog:
     before doing it again. Every step is appended to logs/gateway.log as
     WATCH events, so the System log page shows the outage, the reboot and
     the recovery in one stream with the gateway's own events (a fresh BOOT
-    separator follows once the modem comes back).
+    separator follows once the modem comes back). With WATCH_WEBHOOK set,
+    a Discord-style notice is posted once the internet returns after a
+    triggered reboot — same wording as the old script's.
     """
 
-    def __init__(self, host, user, password, targets, interval, threshold, cooldown):
+    def __init__(self, host, user, password, targets, interval, threshold, cooldown,
+                 webhook=None):
         self.host = host                  # "192.168.0.1" or host:port
         self.user = user
         self.password = password
@@ -733,6 +737,9 @@ class InternetWatchdog:
         self.status = "starting"          # surfaced by GET /api/logs
         self.down_since = None            # epoch the internet went down, or None
         self.last_reboot = None
+        self.webhook = webhook or None    # optional Discord webhook for recovery notices
+        self.pending_notice = False       # owe a recovery notice after a triggered reboot
+        self.outage_start = None          # when the noticed outage began
 
     # -- probes -----------------------------------------------------------
     @staticmethod
@@ -753,6 +760,23 @@ class InternetWatchdog:
         now = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
         append_log([f"{now}  {level:<7}  WATCH | {msg}"])
 
+    # -- notifications ------------------------------------------------------
+    def _notify(self, msg):
+        """Best-effort webhook notice (Discord-style payload, like the old
+        container watchdog). Failures are logged, never raised."""
+        if not self.webhook:
+            return
+        req = urllib.request.Request(
+            self.webhook,
+            data=json.dumps({"username": "Optus", "content": msg}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            self._record("info", "Recovery notice sent to the webhook")
+        except Exception as e:
+            self._record("err", f"Webhook failed: {e}")
+
     # -- cycle -------------------------------------------------------------
     def run(self):
         while not self.stop.is_set():
@@ -768,6 +792,12 @@ class InternetWatchdog:
             if self.down_since is not None:
                 self._record("info", f"Internet restored after {_dur(now - self.down_since)}")
                 self.down_since = None
+            if self.pending_notice:
+                # We rebooted it earlier — send the recovery notice once,
+                # measured from when that outage started.
+                self.pending_notice = False
+                self._notify(f"Internet detected down, restarted modem. "
+                             f"Back online after {_dur(now - (self.outage_start or now))}.")
             self.status = "ok"
             return
         if not self._gw_up():
@@ -810,6 +840,8 @@ class InternetWatchdog:
             return
         if st < 400:
             self.status = "reboot requested"
+            self.pending_notice = True      # notify on recovery, like the old script
+            self.outage_start = self.down_since
             self._record("info", "Modem reboot requested — it will be offline for a minute or two")
         else:
             self.status = f"reboot rejected (HTTP {st})"
@@ -1188,7 +1220,9 @@ def main():
         else:
             WATCHDOG = InternetWatchdog(
                 ARGS.modem, ARGS.user, pw, ARGS.watch_targets.split(),
-                ARGS.watch_interval, ARGS.watch_down, ARGS.watch_cooldown)
+                ARGS.watch_interval, ARGS.watch_down, ARGS.watch_cooldown,
+                # env only — never a CLI arg, so the URL can't leak via ps
+                webhook=os.environ.get("WATCH_WEBHOOK"))
             threading.Thread(target=WATCHDOG.run, name="internet-watchdog",
                              daemon=True).start()
 
