@@ -111,6 +111,10 @@ body {
 a { color: var(--accent); text-decoration: none; }
 a:hover { text-decoration: underline; }
 h1, h2, h3, h4 { margin: 0; font-weight: 650; }
+/* The UA's default dl/p margins would stack on top of the flex gaps that
+   now do all the spacing inside cards — reset them here. (.modal-body p
+   keeps its own margin: that rule is more specific.) */
+dl, p { margin: 0; }
 .muted { color: var(--muted); }
 .faint { color: var(--faint); }
 .small { font-size: 12.5px; }
@@ -258,7 +262,10 @@ html[data-theme="dark"] .nav-item.active { color: #c7d2fe; }
 .card-head h2 svg { width: 17px; height: 17px; color: var(--muted); }
 .card-head .sub { font-size: 12.5px; color: var(--muted); font-weight: 400; }
 .card-head .actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
-.card-body { padding: 16px 18px; }
+/* Flex column so every child (kv list, note, form, table, button row) gets
+   the same gap above and below — nothing has to remember its own margins.
+   Mirrors the .view/.page-box pattern. */
+.card-body { padding: 16px 18px; display: flex; flex-direction: column; gap: 14px; }
 .card-body.tight { padding: 10px 18px; }
 .card-body.flush { padding: 0; }
 
@@ -397,7 +404,11 @@ select { appearance: none; background-image: linear-gradient(45deg, transparent 
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
 .form-grid .span2 { grid-column: 1 / -1; }
 @media (max-width: 640px) { .form-grid { grid-template-columns: 1fr; } }
-.form-actions { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
+/* formCard's own form: fields grid + (hidden) error + actions, stacked with
+   the same gap .card-body uses — so the action buttons keep equal spacing
+   whether the form sits in a card, a modal or straight in .view. */
+.card-form { display: flex; flex-direction: column; gap: 14px; margin: 0; }
+.form-actions { display: flex; gap: 8px; align-items: center; }
 
 /* ------------------------------------------------------------ tables */
 .table-wrap { overflow-x: auto; }

@@ -426,6 +426,7 @@ export function formCard({ title, icon: ic, subtitle, fields, submitText = "Save
   render();
 
   const form = h("form", {
+    class: "card-form",
     onsubmit: async (e) => {
       e.preventDefault();
       errorBox.hidden = true;
