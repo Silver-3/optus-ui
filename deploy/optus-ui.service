@@ -1,0 +1,46 @@
+# systemd unit for running optus-ui on a server (e.g. the "control" LXC).
+#
+# One-time setup on the target machine:
+#   1. copy the project to /opt/optus-ui (server.py, web/, .env, docs/, ...)
+#   2. create the service user:
+#        useradd --system --no-create-home --shell /usr/sbin/nologin optusui
+#        chown -R optusui:optusui /opt/optus-ui && chmod 600 /opt/optus-ui/.env
+#        install -d -o optusui -g optusui /opt/optus-ui/logs
+#   3. let the unprivileged watchdog ping (internet-down detection):
+#        setcap cap_net_raw=ep /usr/bin/ping
+#   4. install this unit and start it:
+#        install -m 644 deploy/optus-ui.service /etc/systemd/system/
+#        systemctl daemon-reload && systemctl enable --now optus-ui
+#
+# The UI listens on 127.0.0.1:8080 by default; set UI_HOST=0.0.0.0 in .env to
+# expose it to the LAN (plain HTTP — only do that on a trusted network).
+
+[Unit]
+Description=Optus UI — web UI for the Optus/Sagemcom F@st 5393 gateway
+Documentation=file:///opt/optus-ui/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=optusui
+Group=optusui
+WorkingDirectory=/opt/optus-ui
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/optus-ui/server.py
+Restart=always
+RestartSec=5
+
+# Hardening. ReadWritePaths keeps the durable gateway log writable under an
+# otherwise read-only filesystem. NoNewPrivileges makes execve ignore the
+# cap_net_raw file capability on /usr/bin/ping, so the capability is granted
+# to the service itself instead — the watchdog's ping inherits it ambiently.
+NoNewPrivileges=true
+AmbientCapabilities=cap_net_raw
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/optus-ui/logs
+
+[Install]
+WantedBy=multi-user.target
