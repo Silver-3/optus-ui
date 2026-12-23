@@ -19,6 +19,18 @@ import {
 const BOOT_RE = /^=+\s*BOOT\s*(\d*)\s*·\s*([^=]+?)\s*=+$/;
 const ENTRY_RE = /^(\S+)\s+(\w+)\s+(\S+)\s+\|\s?(.*)$/;
 
+// Gateway timestamps arrive as "2026-12-23T12:43:11+1100" (event lines) or
+// "2026-12-22 11:53:11" (BOOT separators). Show them the friendly way —
+// "12:43 PM 23/12/26" — reading the gateway's own wall-clock components, so
+// no timezone conversion can ever shift an event to the wrong time.
+function fmtLogWhen(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(String(s ?? ""));
+  if (!m) return String(s ?? "") || "—";
+  const [, y, mo, d, hh, mm] = m;
+  const h24 = Number(hh);
+  return `${h24 % 12 || 12}:${mm} ${h24 < 12 ? "AM" : "PM"} ${d}/${mo}/${y.slice(2)}`;
+}
+
 function parseLog(text) {
   const boots = [];
   const stray = [];
@@ -55,7 +67,7 @@ function entryTable(entries) {
     h("thead", {}, h("tr", {},
       h("th", {}, "Time"), h("th", {}, "Level"), h("th", {}, "Module"), h("th", {}, "Event"))),
     h("tbody", {}, entries.map((e) => h("tr", {},
-      h("td", { class: "mono nowrap" }, e.date || "—"),
+      h("td", { class: "mono nowrap", title: e.date || null }, fmtLogWhen(e.date)),
       h("td", {}, levelCell(e.level)),
       h("td", { class: "mono" }, e.module || "—"),
       h("td", {}, e.msg || "—"))))));
@@ -85,7 +97,7 @@ export async function logsPage(ctx) {
     if (state.level === "warn" &&
         !["err", "error", "warning", "warn"].includes(e.level)) return false;
     if (state.q) {
-      const hay = `${e.date} ${e.module} ${e.msg}`.toLowerCase();
+      const hay = `${e.date} ${fmtLogWhen(e.date)} ${e.module} ${e.msg}`.toLowerCase();
       if (!hay.includes(state.q.toLowerCase())) return false;
     }
     return true;
@@ -95,7 +107,7 @@ export async function logsPage(ctx) {
     const shown = b.entries.filter(passes).reverse();   // newest first
     return card({
       title: b.n != null ? `Boot ${b.n}` : "Boot",
-      subtitle: `Started ${b.when} · showing ${shown.length} of ${b.entries.length} events`,
+      subtitle: `Started ${fmtLogWhen(b.when)} · showing ${shown.length} of ${b.entries.length} events`,
       children: entryTable(shown),
     });
   }
