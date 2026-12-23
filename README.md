@@ -80,6 +80,9 @@ gateway rate-limits logins).
 Set `WATCH_WEBHOOK` to a Discord webhook URL and it posts, once per noticed
 outage: *"Internet detected down, restarted modem. Back online after 2m 40s."*
 — on recovery, after a triggered reboot only. Transient blips stay silent.
+The link has only just come back when the notice posts, so a failed attempt
+is retried (3 tries, 5s apart), and the failure line carries the server's own
+error text — e.g. `HTTP 403 — {"message":"…"}` — rather than a bare status.
 
 Every step is appended to `logs/gateway.log` as `WATCH` events, so the System
 log page shows outage → reboot → recovery in one stream with the gateway's own

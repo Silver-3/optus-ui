@@ -35,6 +35,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -763,19 +764,43 @@ class InternetWatchdog:
     # -- notifications ------------------------------------------------------
     def _notify(self, msg):
         """Best-effort webhook notice (Discord-style payload, like the old
-        container watchdog). Failures are logged, never raised."""
+        container watchdog). This runs the instant the ping comes back, when
+        the link may still be settling, so a single failed attempt says
+        little — retry briefly, and keep the server's own error text (a 403
+        plus Discord's message beats a bare "HTTP Error 403"). Failures are
+        logged, never raised."""
         if not self.webhook:
             return
         req = urllib.request.Request(
             self.webhook,
             data=json.dumps({"username": "Optus", "content": msg}).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                resp.read()
-            self._record("info", "Recovery notice sent to the webhook")
-        except Exception as e:
-            self._record("err", f"Webhook failed: {e}")
+            # discord.com sits behind Cloudflare, which 403s the bare
+            # Python-urllib signature (error 1010) — identify plainly instead.
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "optus-ui (gateway watchdog)"},
+            method="POST")
+        why = "unknown error"
+        for attempt in range(1, 4):
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    resp.read()
+                self._record("info", "Recovery notice sent to the webhook")
+                return
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try:
+                    body = e.read(300).decode("utf-8", "replace").strip()
+                    if body:
+                        detail = f" — {body}"
+                except Exception:
+                    pass
+                why = f"HTTP {e.code}{detail}"
+            except Exception as e:
+                why = str(e) or type(e).__name__
+            if attempt < 3:
+                self._record("warning", f"Webhook attempt {attempt}/3 failed ({why}) — retrying")
+                self.stop.wait(5)          # interruptible: honours shutdown
+        self._record("err", f"Webhook failed after 3 attempts: {why}")
 
     # -- cycle -------------------------------------------------------------
     def run(self):
