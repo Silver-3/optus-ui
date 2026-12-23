@@ -59,12 +59,18 @@ export function agoEpoch(sec) {
 /* Build ip/mac lookups from Pi-hole data so device lists can name (and
    correctly type) devices the gateway itself knows nothing about:
 
-     byIp, byMac        friendly names. Pi-hole local DNS records ("ip name"
-                        strings from /config/dns) are indexed first — those are
-                        the names users deliberately assign to IPs — then
-                        client names from /clients fill the gaps. The gateway
-                        never learns either, so without them devices Pi-hole
-                        serves show as "Unknown device".
+     byIp, byMac        friendly names, most-deliberate source first:
+                        1. Pi-hole local DNS records ("ip name" strings from
+                           /config/dns) — names users deliberately assign;
+                        2. client names from /clients (configured in Pi-hole);
+                        3. network-device hostnames from /network/devices —
+                           what Pi-hole actually observed on the network
+                           (mDNS/DHCP hostnames like "chris-desktop.lan");
+                        4. DHCP lease hostnames from /dhcp/leases — the name
+                           a device requested when Pi-hole's server leased it
+                           an address. The gateway never learns any of these,
+                           so without them devices Pi-hole serves show as
+                           "Unknown device". First source wins per key.
      leasedIp, leasedMac  addresses served by Pi-hole's DHCP server
                         (/dhcp/leases). Device lists use these to show the
                         real lease source instead of trusting the gateway's
@@ -72,7 +78,7 @@ export function agoEpoch(sec) {
 
    Every argument is a raw API response and may be missing or an error object
    ({__error}); missing data simply means fewer names. Keys are lowercased. */
-export function deviceMaps(dnsCfg, clientsData, leasesData) {
+export function deviceMaps(dnsCfg, clientsData, leasesData, netDevices) {
   const byIp = new Map();     // "192.168.1.20" -> "living-tv"
   const byMac = new Map();    // "aa:bb:cc:dd:ee:ff" -> name
   const leasedIp = new Set();
@@ -97,10 +103,29 @@ export function deviceMaps(dnsCfg, clientsData, leasesData) {
       if (/^\d{1,3}(\.\d{1,3}){3}$/.test(String(k ?? "").trim())) put(byIp, k, c.name);
     }
   }
-  // DHCP leases — which addresses Pi-hole's server is handing out
+  // network devices — the hostnames Pi-hole observed per MAC and per IP
+  // (its /network/devices table; where names like "chris-desktop.lan" live)
+  for (const d of netDevices?.devices || []) {
+    let name = "";
+    for (const a of d.ips || []) {
+      const nm = String(a.name ?? "").trim();
+      if (!nm) continue;
+      put(byIp, a.ip, nm);
+      name = name || nm;
+    }
+    if (name) put(byMac, d.hwaddr, name);
+  }
+  // DHCP leases — which addresses Pi-hole's server is handing out, and the
+  // hostname each one requested (the lease "name" is "*" for wildcard
+  // reservations — not a real name)
   for (const l of leasesData?.leases || []) {
     if (l.ip) leasedIp.add(String(l.ip).trim());
     if (l.hwaddr) leasedMac.add(String(l.hwaddr).trim().toLowerCase());
+    const nm = String(l.name ?? "").trim();
+    if (nm && nm !== "*") {
+      put(byIp, l.ip, nm);
+      put(byMac, l.hwaddr, nm);
+    }
   }
 
   return { byIp, byMac, leasedIp, leasedMac };

@@ -8,7 +8,7 @@ export async function dashboard(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner("Checking the gateway…"));
 
-  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, cellR, phSt, phStats, phDnsCfg, phClients] = await all([
+  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, cellR, phSt, phStats, phDnsCfg, phClients, phNet] = await all([
     () => api.get("/api/v1/device"),
     () => api.get("/api/v1/wan/status"),
     () => api.get("/api/v1/wan/ipv4"),
@@ -24,6 +24,7 @@ export async function dashboard(ctx) {
     () => phGet("/stats/summary"),
     () => phGet("/config/dns"),
     () => phGet("/clients"),
+    () => phGet("/network/devices"),
   ]);
 
   if (!ok(dev)) {
@@ -60,8 +61,9 @@ export async function dashboard(ctx) {
   const phQ = ok(phStats) ? ((phStats.summary || phStats).queries || {}) : {};
   const phBlocking = ph ? (ph.blocking === "enabled" || ph.blocking === true) : false;
   // Pi-hole names for devices the gateway has no hostname for (DNS records
-  // first, then client names) — empty lookups when Pi-hole is off/down.
-  const maps = deviceMaps(phDnsCfg, phClients, null);
+  // first, then client names, then network-device hostnames) — empty
+  // lookups when Pi-hole is off/down.
+  const maps = deviceMaps(phDnsCfg, phClients, null, phNet);
 
   const statsRow = h("div", { class: "grid auto" },
     statCard({

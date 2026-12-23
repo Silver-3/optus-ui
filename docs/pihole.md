@@ -61,7 +61,8 @@ so the UI can show the real message.
 | `GET /api/dhcp/leases` | LAN + Hosts pages | "DHCP leases" card (`leases[]` with `ip`, `hwaddr`, `name`, `expires`); on Hosts the lease table also corrects the Type column — devices it lists are "DHCP · Pi-hole", not "static lease" |
 | `GET /api/config/dns` | DNS + Hosts + Dashboard | upstream resolvers; local records from `config.dns.hosts` — also the device-name lookup for both device lists |
 | `GET /api/stats/summary` | DNS + Dashboard | `queries.total/blocked/percent_blocked/unique_domains` |
-| `GET /api/clients` | Hosts + Dashboard | "Clients seen by Pi-hole" card (`clients[]` with `client`, `name`, `comment`, `date_modified`; the card hides when the list is empty); client names are the last-resort device names |
+| `GET /api/clients` | Hosts + Dashboard | "Clients seen by Pi-hole" card (`clients[]` with `client`, `name`, `comment`, `date_modified`; the card hides when the list is empty); client names are a device-name source |
+| `GET /api/network/devices` | Hosts + Dashboard | Device-name lookup: the hostnames Pi-hole observed per MAC and per IP (mDNS/DHCP names like `chris-desktop.lan`) — feeds the same device-name maps |
 | `POST /api/dns/blocking` | DNS page toggle | body `{blocking: bool, timer: null}` — the **only** Pi-hole write this UI performs |
 
 ## UI rules
@@ -69,11 +70,13 @@ so the UI can show the real message.
 - **Provenance:** every card or stat fed by Pi-hole carries a **Pi-hole** pill.
 - **Device names:** the gateway never learns the hostnames of devices it
   doesn't serve DHCP to, so its device lists (Dashboard "Recently seen
-  devices", Hosts "Known devices") fall back to Pi-hole: a local DNS record
-  for the IP first (the names users deliberately assign), then the gateway's
-  own hostname, then the Pi-hole client name for the MAC. The DHCP lease
-  table is the truth for devices Pi-hole serves — they show as
-  **DHCP · Pi-hole** instead of "static lease".
+  devices", Hosts "Known devices") fall back to Pi-hole, most-deliberate
+  source first: a local DNS record for the IP (the names users deliberately
+  assign), the gateway's own hostname, a Pi-hole client name, a
+  network-device hostname from `/api/network/devices` (what Pi-hole actually
+  observed, e.g. `chris-desktop.lan`), then the DHCP lease's requested
+  hostname. The DHCP lease table is the truth for devices Pi-hole serves —
+  they show as **DHCP · Pi-hole** instead of "static lease".
 - **Graceful degradation:** a Pi-hole failure never breaks a page. Cards are
   skipped when `configured:false`; when Pi-hole is configured but unreachable
   the card shows a warning note instead of data.

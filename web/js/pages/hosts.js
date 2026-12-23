@@ -16,13 +16,14 @@ export async function hostsPage(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner());
 
-  const [hosts, arp, phSt, phClients, phDnsCfg, phLeases] = await all([
+  const [hosts, arp, phSt, phClients, phDnsCfg, phLeases, phNet] = await all([
     () => api.get("/api/v1/hosts"),
     () => api.get("/api/v1/hosts/arp_table"),
     () => api.get("/api/pihole/status"),
     () => phGet("/clients"),
     () => phGet("/config/dns"),
     () => phGet("/dhcp/leases"),
+    () => phGet("/network/devices"),
   ]);
 
   const list = ok(hosts) ? (hosts.hosts?.list || []) : [];
@@ -42,9 +43,10 @@ export async function hostsPage(ctx) {
 
   /* Name + lease lookups from Pi-hole: the gateway has no hostnames for
      devices Pi-hole's DHCP serves, and its type field mislabels them as
-     static — DNS records and client names fill the gap, the lease table
-     corrects the type. Empty maps when Pi-hole is off/unreachable. */
-  const maps = deviceMaps(phDnsCfg, phClients, phLeases);
+     static — DNS records, network-device hostnames, client names and lease
+     hostnames fill the gap, the lease table corrects the type. Empty maps
+     when Pi-hole is off/unreachable. */
+  const maps = deviceMaps(phDnsCfg, phClients, phLeases, phNet);
 
   const summary = h("div", { class: "grid auto" },
     h("div", { class: "stat" }, h("div", { class: "stat-icon ok" }, icon("check")),
