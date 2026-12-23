@@ -19,13 +19,28 @@ import {
 const BOOT_RE = /^=+\s*BOOT\s*(\d*)\s*·\s*([^=]+?)\s*=+$/;
 const ENTRY_RE = /^(\S+)\s+(\w+)\s+(\S+)\s+\|\s?(.*)$/;
 
-// Gateway timestamps arrive as "2026-12-23T12:43:11+1100" (event lines) or
-// "2026-12-22 11:53:11" (BOOT separators). Show them the friendly way —
-// "12:43 PM 23/12/26" — reading the gateway's own wall-clock components, so
-// no timezone conversion can ever shift an event to the wrong time.
+// Timestamps arrive two ways: gateway event lines carry their real UTC offset
+// ("2026-12-23T12:43:11+1100"), while lines server.py writes synthetically use
+// the server's own zone (often UTC, "+0000"), and BOOT separators carry the
+// gateway's wall clock with no offset ("2026-12-22 11:53:11"). Show everything
+// as "12:43 PM 23/12/26" in the viewer's time: offset-carrying stamps are
+// converted (so a UTC WATCH line and the gateway's local lines line up), and
+// offset-less BOOT stamps are read as wall-clock components as-is.
 function fmtLogWhen(s) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(String(s ?? ""));
-  if (!m) return String(s ?? "") || "—";
+  const str = String(s ?? "");
+  const om = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?)(Z|[+-]\d{2}):?(\d{2})\b/.exec(str);
+  if (om) {
+    const d = new Date(`${om[1].replace(" ", "T")}${om[2] === "Z" ? "Z" : `${om[2]}:${om[3]}`}`);
+    if (!isNaN(d.getTime())) {
+      const hh = d.getHours();
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mo = String(d.getMonth() + 1).padStart(2, "0");
+      return `${hh % 12 || 12}:${mm} ${hh < 12 ? "AM" : "PM"} ${dd}/${mo}/${String(d.getFullYear()).slice(2)}`;
+    }
+  }
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/.exec(str);
+  if (!m) return str || "—";
   const [, y, mo, d, hh, mm] = m;
   const h24 = Number(hh);
   return `${h24 % 12 || 12}:${mm} ${h24 < 12 ? "AM" : "PM"} ${d}/${mo}/${y.slice(2)}`;
