@@ -8,7 +8,7 @@ export async function dashboard(ctx) {
   const { view } = ctx;
   view.replaceChildren(spinner("Checking the gateway…"));
 
-  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, phSt, phStats, phDnsCfg, phClients] = await all([
+  const [dev, status, ipv4, eth, stats, ssidStatus, hosts, ntp, led, landing, cellR, phSt, phStats, phDnsCfg, phClients] = await all([
     () => api.get("/api/v1/device"),
     () => api.get("/api/v1/wan/status"),
     () => api.get("/api/v1/wan/ipv4"),
@@ -19,6 +19,7 @@ export async function dashboard(ctx) {
     () => api.get("/api/v1/ntp"),
     () => api.get("/api/v1/optus/led"),
     () => api.get("/api/v1/optus/landing"),
+    () => api.get("/api/v1/optus/cellular"),
     () => api.get("/api/pihole/status"),
     () => phGet("/stats/summary"),
     () => phGet("/config/dns"),
@@ -35,6 +36,20 @@ export async function dashboard(ctx) {
   const wanUp = ok(status) && String(status.status).toLowerCase() === "up";
   const addr = ok(ipv4) ? ipv4.wan?.ipv4?.address : null;
   const gw = ok(landing) ? landing.device?.connection_type : null;
+  // Cellular backup badge state — this is an LTE gateway: while the fixed
+  // (FTTH/ethernet) WAN runs, the mobile interface is DORMANT; any other
+  // status, or a network actually in use, means the internet failed over
+  // to cellular because the fixed link went down.
+  const cell = ok(cellR) ? (cellR.cellular?.interfaces || null) : null;
+  const cellStatus = cell ? String(cell.status || "").toUpperCase() : "";
+  const cellActive = cell !== null
+    && (!["", "DORMANT", "DOWN", "OFF", "DISABLED", "UNKNOWN"].includes(cellStatus)
+        || Boolean(cell.network_in_use || cell.current_access_technology));
+  const cellBadge = cell === null ? null : cellActive
+    ? h("span", { class: "row wrap" },
+        pill("Cellular", "warn"),
+        h("span", { class: "muted small" }, "fixed WAN down — on backup"))
+    : pill("Cellular backup · idle", "muted");
   const ethInfo = ok(eth) ? eth.wan?.ethernet : null;
   const rx = ok(stats) ? Number(stats.wan?.ip?.stats?.rx?.bytes || 0) : 0;
   const tx = ok(stats) ? Number(stats.wan?.ip?.stats?.tx?.bytes || 0) : 0;
@@ -51,7 +66,11 @@ export async function dashboard(ctx) {
   const statsRow = h("div", { class: "grid auto" },
     statCard({
       label: "Internet", value: wanUp ? "Connected" : "Down",
-      sub: gw ? `Connection type: ${gw}` : undefined,
+      sub: (gw || cellBadge)
+        ? h("div", { class: "row wrap" },
+            gw ? h("span", { class: "muted small" }, `Connection type: ${gw}`) : null,
+            cellBadge)
+        : undefined,
       icon: "globe", tone: wanUp ? "ok" : "bad",
     }),
     statCard({
