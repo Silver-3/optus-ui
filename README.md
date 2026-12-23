@@ -30,6 +30,16 @@ The password is read once at login and never stored. Open the URL, enter the
 password, and you're in. Sessions live in the server's memory only — restarting
 `server.py` logs everyone out.
 
+### Run it as a service
+
+`deploy/optus-ui.service` runs it under systemd: a dedicated `optusui` user,
+read-only filesystem except the log dir, auto-restart on failure. One-time
+setup on the target machine (full steps in the unit's header comments): copy
+the project to `/opt/optus-ui`, create the user, `chmod 600 .env`,
+`install -d` the `logs/` dir, give the watchdog's ping its capability
+(`setcap cap_net_raw=ep /usr/bin/ping`), then
+`systemctl enable --now optus-ui`.
+
 ## What's in it
 
 | Area | Page | Notes |
@@ -56,6 +66,25 @@ page renders that file with level/text filtering; when recording is off it falls
 back to the gateway's live buffer. Recording interval is `LOG_POLL` seconds
 (default 60; `0` disables, or `--log-poll`). The file rotates itself once it
 passes 4 MB.
+
+## Internet watchdog (optional)
+
+With `WATCHDOG=1` in `.env`, `server.py` also runs a background **watchdog**.
+It pings `WATCH_TARGETS` (default `1.1.1.1 8.8.8.8`) every `WATCH_INTERVAL`
+seconds; if the internet stays down for `WATCH_DOWN` seconds (default 60)
+while the modem itself still answers — so a modem reboot or a lost local link
+never counts — it logs in and reboots the gateway, then waits out
+`WATCH_COOLDOWN` (default 600s; failed attempts cool down too, since the
+gateway rate-limits logins).
+
+Set `WATCH_WEBHOOK` to a Discord webhook URL and it posts, once per noticed
+outage: *"Internet detected down, restarted modem. Back online after 2m 40s."*
+— on recovery, after a triggered reboot only. Transient blips stay silent.
+
+Every step is appended to `logs/gateway.log` as `WATCH` events, so the System
+log page shows outage → reboot → recovery in one stream with the gateway's own
+events. The webhook URL is a secret: keep it in `.env`, never in a committed
+file.
 
 ## Pi-hole integration (optional)
 
@@ -86,12 +115,17 @@ browser ──► server.py (static SPA + auth proxy) ──► modem REST API
 
 browser ──► server.py ──► Pi-hole API   (optional; /api/pihole/* passthrough,
                                           one shared server-side session)
+
+server.py ──► ping targets ──► modem reboot API + webhook
+              (optional watchdog thread; WATCH events → logs/gateway.log)
 ```
 
-- `server.py` — proxy + static server + background log recorder (stdlib only)
+- `server.py` — proxy + static server + log recorder + internet watchdog
+  (stdlib only)
 - `web/` — the SPA: `index.html`, `css/style.css`, `js/{app,api,ui,pihole}.js`,
   `js/pages/*.js` (one module per page)
 - `logs/gateway.log` — the recorded event history (created at runtime, gitignored)
+- `deploy/optus-ui.service` — systemd unit for running it as a service
 - `docs/api.md` — the reverse-engineered API map this UI was built from
 - `docs/pihole.md` — the Pi-hole integration: config, routes, troubleshooting
 
@@ -134,4 +168,7 @@ show a note instead of crashing.
   `--host 0.0.0.0`, anyone on the LAN can reach the login page — the modem
   itself rate-limits logins, but put it behind a firewall/tunnel if you don't
   trust the LAN.
+- The internet watchdog reboots the gateway automatically. It's off by
+  default, but when enabled a sustained outage really does reboot the modem —
+  check `WATCH_DOWN`/`WATCH_COOLDOWN` suit your network before turning it on.
 - The modem speaks plain HTTP on the LAN; the proxy doesn't add TLS.
