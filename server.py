@@ -29,6 +29,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import ssl
 import subprocess
 import sys
@@ -76,6 +77,7 @@ ARGS = None        # parsed CLI args (set once in main)
 SESSIONS = {}      # sid -> Session (browser session -> modem session)
 FAILS = {}         # ip -> [timestamps] of failed logins
 RECORDER = None    # LogRecorder instance (set once in main, or None)
+WATCHDOG = None    # InternetWatchdog instance (set once in main, or None)
 PIHOLE = None      # Pihole client instance (set once in main, or None)
 LOCK = threading.Lock()
 
@@ -386,6 +388,60 @@ def _unwrap_obj(data):
     return obj
 
 
+def _log_size():
+    try:
+        return os.path.getsize(LOG_FILE)
+    except OSError:
+        return -1
+
+
+def _rotate_log():
+    """Keep the tail of an over-large file, cutting at a BOOT line if possible."""
+    try:
+        with open(LOG_FILE, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return
+    cut = len(text) - LOG_KEEP
+    if cut <= 0:
+        return
+    tail = text[cut:]
+    m = re.search(r"\n" + re.escape(BOOT_MARK), tail)
+    if m:
+        nl = tail.find("\n", m.end())
+        keep = tail[nl + 1:] if nl >= 0 else ""
+    else:
+        nl = tail.find("\n")
+        keep = tail[nl + 1:] if nl >= 0 else ""
+    if not keep:
+        return
+    try:
+        with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as fh:
+            fh.write(f"# ...earlier history truncated - log exceeded {LOG_MAX // 1048576} MB...\n")
+            fh.write(keep)
+        os.replace(LOG_FILE + ".tmp", LOG_FILE)
+    except OSError:
+        pass
+
+
+def append_log(lines):
+    """Append lines to the durable gateway log — writing the header on first
+    use and rotating once the file passes LOG_MAX.
+
+    Shared by the LogRecorder and the InternetWatchdog so everything the UI
+    records lands in one file: the System log page shows it as one stream.
+    """
+    if not lines:
+        return
+    os.makedirs(LOG_DIR, exist_ok=True)
+    if _log_size() < 0:
+        lines = LOG_HEADER + lines
+    if _log_size() > LOG_MAX:
+        _rotate_log()
+    with open(LOG_FILE, "a", encoding="utf-8") as fh:
+        fh.write("".join(ln + "\n" for ln in lines))
+
+
 # Lines the recorder itself writes (see _record_entries / _boot_line). Used to
 # rebuild dedupe state from an existing log file on startup, and to collapse
 # duplicate BOOT sections left behind by the pre-fix restart behaviour.
@@ -457,48 +513,13 @@ class LogRecorder:
 
     # -- file handling ---------------------------------------------------
     def _size(self):
-        try:
-            return os.path.getsize(LOG_FILE)
-        except OSError:
-            return -1
+        return _log_size()
 
     def _append(self, lines):
         if not lines:
             return
-        os.makedirs(LOG_DIR, exist_ok=True)
-        if self._size() > LOG_MAX:
-            self._rotate()
-        with open(LOG_FILE, "a", encoding="utf-8") as fh:
-            fh.write("".join(ln + "\n" for ln in lines))
+        append_log(lines)
         self.file_size = self._size()
-
-    def _rotate(self):
-        """Keep the tail of an over-large file, cutting at a BOOT line if possible."""
-        try:
-            with open(LOG_FILE, encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-        except OSError:
-            return
-        cut = len(text) - LOG_KEEP
-        if cut <= 0:
-            return
-        tail = text[cut:]
-        m = re.search(r"\n" + re.escape(BOOT_MARK), tail)
-        if m:
-            nl = tail.find("\n", m.end())
-            keep = tail[nl + 1:] if nl >= 0 else ""
-        else:
-            nl = tail.find("\n")
-            keep = tail[nl + 1:] if nl >= 0 else ""
-        if not keep:
-            return
-        try:
-            with open(LOG_FILE + ".tmp", "w", encoding="utf-8") as fh:
-                fh.write(f"# ...earlier history truncated - log exceeded {LOG_MAX // 1048576} MB...\n")
-                fh.write(keep)
-            os.replace(LOG_FILE + ".tmp", LOG_FILE)
-        except OSError:
-            pass
 
     # -- poll cycle -------------------------------------------------------
     def _load_state(self):
@@ -585,9 +606,7 @@ class LogRecorder:
         size = self._size()
         fresh = size < 0 or (self.file_size >= 0 and size < self.file_size)
         if fresh:
-            self.seen = set()
-            if size < 0:
-                self._append(LOG_HEADER)
+            self.seen = set()   # append_log writes the header on first use
         self._check_boot(dev, force=fresh)
         self._record_entries(entries)
         self._check_wan(wan)
@@ -685,6 +704,116 @@ class LogRecorder:
             except (ModemError, OSError, ValueError, http.client.HTTPException) as e:
                 self.status = f"error: {e}"
             self.stop.wait(self.interval)
+
+
+# ---------------------------------------------------------------- watchdog
+class InternetWatchdog:
+    """Reboot the gateway when the internet stays down — the old
+    /usr/local/bin/internet_watchdog.sh, moved into the UI.
+
+    Pings the targets every `interval` seconds; if none answers for
+    `threshold` seconds continuously — while the modem itself is still
+    reachable, so a modem reboot or a lost local link doesn't count — it
+    logs in and POSTs /api/v1/device/reboot, then waits out `cooldown`
+    before doing it again. Every step is appended to logs/gateway.log as
+    WATCH events, so the System log page shows the outage, the reboot and
+    the recovery in one stream with the gateway's own events (a fresh BOOT
+    separator follows once the modem comes back).
+    """
+
+    def __init__(self, host, user, password, targets, interval, threshold, cooldown):
+        self.host = host                  # "192.168.0.1" or host:port
+        self.user = user
+        self.password = password
+        self.targets = targets or ["1.1.1.1", "8.8.8.8"]
+        self.interval = max(2, int(interval))
+        self.threshold = max(10, int(threshold))
+        self.cooldown = max(0, int(cooldown))
+        self.stop = threading.Event()
+        self.status = "starting"          # surfaced by GET /api/logs
+        self.down_since = None            # epoch the internet went down, or None
+        self.last_reboot = None
+
+    # -- probes -----------------------------------------------------------
+    @staticmethod
+    def _ping(host):
+        try:
+            return subprocess.run(
+                ["ping", "-c1", "-W2", host], capture_output=True, timeout=8,
+            ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+    def _gw_up(self):
+        return self._ping(self.host.split(":")[0])
+
+    # -- logging -----------------------------------------------------------
+    @staticmethod
+    def _record(level, msg):
+        now = datetime.now().astimezone().strftime("%Y-%m-%dT%H:%M:%S%z")
+        append_log([f"{now}  {level:<7}  WATCH | {msg}"])
+
+    # -- cycle -------------------------------------------------------------
+    def run(self):
+        while not self.stop.is_set():
+            try:
+                self._check()
+            except Exception as e:       # a dead watchdog is worse than a noisy one
+                self.status = f"error: {e}"
+            self.stop.wait(self.interval)
+
+    def _check(self):
+        now = time.time()
+        if any(self._ping(t) for t in self.targets):
+            if self.down_since is not None:
+                self._record("info", f"Internet restored after {_dur(now - self.down_since)}")
+                self.down_since = None
+            self.status = "ok"
+            return
+        if not self._gw_up():
+            # The modem itself isn't answering (rebooting, or our own link is
+            # down): don't count this as internet downtime.
+            if self.down_since is not None:
+                self._record("info", "Modem unreachable — pausing downtime checks")
+                self.down_since = None
+            self.status = "paused: modem unreachable"
+            return
+        if self.down_since is None:
+            self.down_since = now
+            self.status = "watching: internet down"
+            self._record("warning",
+                         f"Internet down ({', '.join(self.targets)} not answering), watching…")
+            return
+        down_for = now - self.down_since
+        if down_for < self.threshold:
+            self.status = f"watching: down {int(down_for)}s"
+            return
+        if self.last_reboot is not None and now - self.last_reboot < self.cooldown:
+            self.status = f"down {int(down_for)}s — in reboot cooldown"
+            return
+        self._reboot()
+
+    def _reboot(self):
+        # Set the cooldown clock up front: the gateway rate-limits logins, so
+        # retrying the reboot every interval during a long outage could lock
+        # us out exactly when we need it — failed attempts cool down too.
+        self.last_reboot = time.time()
+        self._record("err", f"Internet down for {_dur(time.time() - self.down_since)} "
+                            f"— rebooting the modem")
+        try:
+            modem = Modem(self.host, self.user)
+            modem.login(self.password)
+            st, _, _ = modem.call("POST", "/api/v1/device/reboot", {})
+        except (AuthFailed, ModemError, OSError, ValueError, http.client.HTTPException) as e:
+            self.status = f"reboot failed: {e}"
+            self._record("err", f"Reboot failed: {e}")
+            return
+        if st < 400:
+            self.status = "reboot requested"
+            self._record("info", "Modem reboot requested — it will be offline for a minute or two")
+        else:
+            self.status = f"reboot rejected (HTTP {st})"
+            self._record("err", f"Reboot rejected by the modem (HTTP {st})")
 
 
 # ---------------------------------------------------------------- HTTP server
@@ -851,11 +980,17 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             size, text = 0, ""
         rec = RECORDER
+        wd = WATCHDOG
         return self._json(200, {
             "recording": rec is not None,
             "status": rec.status if rec else "off",
             "interval": rec.interval if rec else 0,
             "last_poll": rec.last_poll if rec else None,
+            "watchdog": None if wd is None else {
+                "interval": wd.interval, "threshold": wd.threshold,
+                "cooldown": wd.cooldown, "targets": wd.targets,
+                "status": wd.status,
+            },
             "path": os.path.relpath(LOG_FILE, HERE),
             "size": size,
             "truncated": truncated,
@@ -991,7 +1126,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ARGS, RECORDER, PIHOLE
+    global ARGS, RECORDER, WATCHDOG, PIHOLE
     load_dotenv()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1016,6 +1151,21 @@ def main():
                     default=int(os.environ.get("LOG_POLL", "60")),
                     help="record the gateway log to logs/gateway.log every N "
                          "seconds (0 disables; needs ADMIN_PASSWORD)")
+    ap.add_argument("--watchdog", action="store_true",
+                    default=os.environ.get("WATCHDOG", "").strip().lower() in ("1", "true", "yes", "on"),
+                    help="reboot the gateway when the internet stays down (needs "
+                         "ADMIN_PASSWORD; events are recorded in the gateway log)")
+    ap.add_argument("--watch-targets", default=os.environ.get("WATCH_TARGETS", "1.1.1.1 8.8.8.8"),
+                    help="space-separated IPs to ping — any answer means the internet is up")
+    ap.add_argument("--watch-interval", type=int,
+                    default=int(os.environ.get("WATCH_INTERVAL", "5")),
+                    help="seconds between internet checks (default 5)")
+    ap.add_argument("--watch-down", type=int,
+                    default=int(os.environ.get("WATCH_DOWN", "60")),
+                    help="seconds of continuous downtime before rebooting (default 60)")
+    ap.add_argument("--watch-cooldown", type=int,
+                    default=int(os.environ.get("WATCH_COOLDOWN", "600")),
+                    help="minimum seconds between reboots (default 600)")
     ARGS = ap.parse_args()
 
     if ARGS.log_poll > 0:
@@ -1027,6 +1177,20 @@ def main():
         else:
             print("log recording disabled: set ADMIN_PASSWORD in .env (or the "
                   "environment) to record gateway history", file=sys.stderr)
+
+    if ARGS.watchdog:
+        pw = os.environ.get("ADMIN_PASSWORD") or os.environ.get("MODEM_PASSWORD")
+        if not pw or pw == "change-me":
+            print("watchdog disabled: set ADMIN_PASSWORD in .env (or the environment) "
+                  "so it can log in and reboot the gateway", file=sys.stderr)
+        elif not shutil.which("ping"):
+            print("watchdog disabled: the ping binary is not available", file=sys.stderr)
+        else:
+            WATCHDOG = InternetWatchdog(
+                ARGS.modem, ARGS.user, pw, ARGS.watch_targets.split(),
+                ARGS.watch_interval, ARGS.watch_down, ARGS.watch_cooldown)
+            threading.Thread(target=WATCHDOG.run, name="internet-watchdog",
+                             daemon=True).start()
 
     if ARGS.pihole:
         PIHOLE = Pihole(ARGS.pihole, ARGS.pihole_password, ARGS.pihole_verify_tls)

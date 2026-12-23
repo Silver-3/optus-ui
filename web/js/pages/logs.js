@@ -208,6 +208,9 @@ export async function logsPage(ctx) {
     const recPill = rec.recording
       ? pill(`Recording · every ${rec.interval}s`, "ok")
       : pill("Recording off", "warn");
+    const wdPill = rec.watchdog
+      ? pill(`Watchdog on · reboots after ${rec.watchdog.threshold}s down`, "ok")
+      : null;
     const lastPoll = rec.last_poll
       ? fmt.ago(new Date(rec.last_poll * 1000).toISOString())
       : "never";
@@ -217,11 +220,16 @@ export async function logsPage(ctx) {
       subtitle: `${rec.path} · ${fmt.bytes(rec.size)} · last poll ${lastPoll}`,
       actions: [levelSel, searchInp, refreshBtn(load),
                 actionBtn("Clear", clearLog, { cls: "danger", ic: "trash" })],
-      children: h("div", { class: "row wrap" }, recPill,
-        h("span", { class: "muted small" },
-          rec.recording
-            ? `Recorder status: ${rec.status}`
-            : "server.py was started without a modem password (or with --log-poll 0).")),
+      children: h("div", { class: "col" },
+        h("div", { class: "row wrap" }, recPill, wdPill,
+          h("span", { class: "muted small" },
+            rec.recording
+              ? `Recorder status: ${rec.status}`
+              : "server.py was started without a modem password (or with --log-poll 0).")),
+        rec.watchdog
+          ? h("span", { class: "muted small" },
+              `Watchdog: ${rec.watchdog.status} · pings ${rec.watchdog.targets.join(", ")} every ${rec.watchdog.interval}s`)
+          : null),
     });
 
     renderContent();
