@@ -258,10 +258,14 @@ export function modal({ title, children, actions = [], wide = false, onClose }) 
 export function confirmDialog({ title, text, confirmText = "Confirm", danger = false, requireText = null, body }) {
   return new Promise((resolve) => {
     let input = null;
+    // NB: resolve *before* m.close() — the modal's onClose hook settles the
+    // promise with false for dismissed dialogs, so closing first would make
+    // this resolve(true) a no-op and every confirmation would silently act
+    // as "Cancel" (the port-forward-delete-does-nothing bug).
     const okBtn = h("button", {
       class: `btn ${danger ? "danger" : "primary"}`, type: "button",
       disabled: !!requireText,
-      onclick: () => { m.close(); resolve(true); },
+      onclick: () => { resolve(true); m.close(); },
     }, confirmText);
     const cancelBtn = h("button", { class: "btn", type: "button", onclick: () => { m.close(); resolve(false); } }, "Cancel");
     const children = [
